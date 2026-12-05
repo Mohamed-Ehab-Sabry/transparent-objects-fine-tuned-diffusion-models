@@ -1,0 +1,21 @@
+# Core deep learning stack
+torch>=2.2
+torchvision>=0.17
+numpy>=1.24
+
+# Diffusion / text-to-image fine-tuning
+diffusers>=0.27
+transformers>=4.38
+accelerate>=0.27
+peft>=0.10
+safetensors>=0.4
+huggingface-hub>=0.23
+
+# Evaluation + XAI
+scikit-learn>=1.3
+scipy>=1.10
+matplotlib>=3.7
+Pillow>=10.0
+
+# Utilities
+tqdm>=4.66
