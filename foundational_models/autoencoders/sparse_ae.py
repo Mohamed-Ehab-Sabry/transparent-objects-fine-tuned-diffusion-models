@@ -3,6 +3,7 @@ import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from main_project.xai import TSNEExplainer
 
 
 class SparseAutoencoder(nn.Module):
@@ -271,3 +272,36 @@ class SparseAutoencoder(nn.Module):
         x = x.to(self.device).flatten(1)
 
         return self.encoder(x)
+
+    # Visualize latent representations using t-SNE
+    @torch.no_grad()
+    def visualize_tsne(
+        self,
+        x,
+        labels=None,
+        save_path=None,
+        perplexity=30
+    ):
+        self.eval()
+
+        # Extract latent features
+        features = self.encode(x)
+
+        # Apply t-SNE
+        tsne = TSNEExplainer(
+            perplexity=perplexity,
+            random_state=42
+        )
+
+        embeddings = tsne.fit_transform(features)
+
+        # Plot results
+        fig, ax = tsne.plot(
+            embeddings,
+            labels=labels,
+            title="Sparse Autoencoder - t-SNE",
+            save_path=save_path
+        )
+
+        return embeddings, fig, ax
+
