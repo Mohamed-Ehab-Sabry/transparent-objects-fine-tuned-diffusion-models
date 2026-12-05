@@ -148,111 +148,6 @@ class CrossAttention2d(nn.Module):
         return x + self.gamma * out
 
 
-# Cross Attention 1D XAI (for MLP / flattened / sequence models)
-class CrossAttention1d(nn.Module):
-    def __init__(self, in_dim, context_dim):
-        super().__init__()
-
-        self.in_dim = in_dim
-        self.context_dim = context_dim
-
-        inter_dim = max(in_dim // 8, 1)
-
-        self.query = nn.Linear(in_dim, inter_dim)
-        self.key = nn.Linear(context_dim, inter_dim)
-        self.value = nn.Linear(context_dim, in_dim)
-
-        self.output_proj = nn.Linear(in_dim, in_dim)
-
-        self.scale = inter_dim ** -0.5
-        self.gamma = nn.Parameter(torch.zeros(1))
-        self.last_attn = None
-
-    def forward(self, x, context, context_mask=None, attn_mask=None):
-        squeezed = x.ndim == 2
-        if squeezed:
-            x = x.unsqueeze(1)
-
-        if x.ndim != 3:
-            raise ValueError("x must have shape (B,N,C) or (B,C)")
-
-        if context.ndim != 3:
-            raise ValueError("context must have shape (B,T,D)")
-
-        B, N, C = x.shape
-        B_context, T, D = context.shape
-
-        if B != B_context:
-            raise ValueError("Batch sizes must match")
-
-        if C != self.in_dim:
-            raise ValueError("Unexpected query feature dimension")
-
-        if D != self.context_dim:
-            raise ValueError("Unexpected context dimension")
-
-        if T == 0:
-            raise ValueError("Context cannot be empty")
-
-        q = self.query(x)
-        k = self.key(context)
-        v = self.value(context)
-
-        scores = torch.bmm(q, k.transpose(1, 2)) * self.scale
-
-        # keep[b, n, t] == True means query n may attend to context token t
-        keep = None
-
-        if context_mask is not None:
-            if context_mask.shape != (B, T):
-                raise ValueError("context_mask must have shape (B,T)")
-
-            context_mask = context_mask.to(
-                device=scores.device,
-                dtype=torch.bool
-            )
-
-            keep = context_mask[:, None, :].expand(B, N, T)
-
-        if attn_mask is not None:
-            attn_mask = attn_mask.to(
-                device=scores.device,
-                dtype=torch.bool
-            )
-
-            if attn_mask.ndim == 2:
-                if attn_mask.shape != (N, T):
-                    raise ValueError("attn_mask must have shape (N,T) or (B,N,T)")
-                attn_mask = attn_mask.unsqueeze(0)
-            elif attn_mask.ndim == 3:
-                if attn_mask.shape != (B, N, T):
-                    raise ValueError("attn_mask must have shape (N,T) or (B,N,T)")
-            else:
-                raise ValueError("attn_mask must have shape (N,T) or (B,N,T)")
-
-            keep = attn_mask if keep is None else keep & attn_mask
-
-        if keep is not None:
-            if not keep.any(dim=-1).all():
-                raise ValueError(
-                    "Each query position needs at least one valid context token"
-                )
-
-            scores = scores.masked_fill(
-                ~keep,
-                torch.finfo(scores.dtype).min
-            )
-
-        attn = F.softmax(scores, dim=-1)
-        self.last_attn = attn.detach()
-
-        out = torch.bmm(attn, v)
-        out = self.output_proj(out)
-        out = x + self.gamma * out
-
-        return out.squeeze(1) if squeezed else out
-
-
 def visualize_cross_attention(
     attention_module,
     token_labels,
@@ -314,3 +209,196 @@ def visualize_cross_attention(
 
     return maps
 
+
+
+# =========================================================
+# t-SNE XAI Visualization
+# =========================================================
+
+class TSNEExplainer:
+    """
+    General t-SNE visualization class.
+
+    Receives features extracted from any model,
+    reduces them to 2D, and visualizes the result.
+    """
+
+    def __init__(
+        self,
+        perplexity=30,
+        random_state=42,
+        learning_rate="auto"
+    ):
+        self.perplexity = perplexity
+        self.random_state = random_state
+        self.learning_rate = learning_rate
+        self.embedding_ = None
+
+    def fit_transform(self, features):
+        """
+        Convert model features into a 2D t-SNE embedding.
+
+        Args:
+            features: Tensor or NumPy array.
+                       Shape: (samples, features)
+
+        Returns:
+            2D NumPy array: (samples, 2)
+        """
+        import numpy as np
+        from sklearn.manifold import TSNE
+
+        # Convert PyTorch tensors to NumPy
+        if hasattr(features, "detach"):
+            features = features.detach().cpu().numpy()
+        else:
+            features = np.asarray(features)
+
+        # Flatten feature maps while preserving the sample dimension
+        if features.ndim < 2:
+            raise ValueError(
+                "Features must contain a sample dimension "
+                "and a feature dimension."
+            )
+
+        if features.ndim > 2:
+            features = features.reshape(features.shape[0], -1)
+
+        if features.shape[0] < 2:
+            raise ValueError("t-SNE requires at least 2 samples.")
+
+        if not np.isfinite(features).all():
+            raise ValueError("Features contain NaN or infinite values.")
+
+        # Perplexity must be smaller than the number of samples
+        effective_perplexity = min(
+            self.perplexity,
+            features.shape[0] - 1
+        )
+
+        if effective_perplexity <= 0:
+            raise ValueError("Perplexity must be greater than zero.")
+
+        tsne = TSNE(
+            n_components=2,
+            perplexity=effective_perplexity,
+            random_state=self.random_state,
+            learning_rate=self.learning_rate,
+            init="pca"
+        )
+
+        self.embedding_ = tsne.fit_transform(features)
+
+        return self.embedding_
+
+    def plot(
+        self,
+        embeddings=None,
+        labels=None,
+        title="t-SNE Feature Visualization",
+        save_path=None
+    ):
+        """
+        Plot the 2D t-SNE embedding.
+
+        Args:
+            embeddings: Output of fit_transform().
+            labels: Optional labels for coloring the samples.
+            title: Plot title.
+            save_path: Optional path to save the plot.
+
+        Returns:
+            fig, ax
+        """
+        import numpy as np
+        import matplotlib.pyplot as plt
+        import os
+
+        if embeddings is None:
+            embeddings = self.embedding_
+
+        if embeddings is None:
+            raise ValueError(
+                "Run fit_transform() before plotting."
+            )
+
+        embeddings = np.asarray(embeddings)
+
+        if embeddings.ndim != 2 or embeddings.shape[1] != 2:
+            raise ValueError("Embeddings must have shape (samples, 2).")
+
+        fig, ax = plt.subplots(figsize=(8, 6))
+
+        if labels is None:
+            ax.scatter(
+                embeddings[:, 0],
+                embeddings[:, 1],
+                alpha=0.7
+            )
+        else:
+            if hasattr(labels, "detach"):
+                labels = labels.detach().cpu().numpy()
+
+            labels = np.asarray(labels).reshape(-1)
+
+            if len(labels) != len(embeddings):
+                raise ValueError(
+                    "The number of labels must match the number of samples."
+                )
+
+            for label in np.unique(labels):
+                mask = labels == label
+
+                ax.scatter(
+                    embeddings[mask, 0],
+                    embeddings[mask, 1],
+                    label=str(label),
+                    alpha=0.7
+                )
+
+            ax.legend(title="Labels")
+
+        ax.set_title(title)
+        ax.set_xlabel("t-SNE Component 1")
+        ax.set_ylabel("t-SNE Component 2")
+        ax.grid(alpha=0.2)
+
+        if save_path is not None:
+            folder = os.path.dirname(save_path)
+            if folder:
+                os.makedirs(folder, exist_ok=True)
+
+            fig.savefig(save_path, dpi=300, bbox_inches="tight")
+
+        return fig, ax
+
+    def save(self, embeddings=None, output_path="tsne_embeddings.csv"):
+        """
+        Save the 2D embeddings as a CSV file.
+        """
+        import numpy as np
+        import os
+
+        if embeddings is None:
+            embeddings = self.embedding_
+
+        if embeddings is None:
+            raise ValueError(
+                "Run fit_transform() before saving."
+            )
+
+        embeddings = np.asarray(embeddings)
+
+        folder = os.path.dirname(output_path)
+        if folder:
+            os.makedirs(folder, exist_ok=True)
+
+        np.savetxt(
+            output_path,
+            embeddings,
+            delimiter=",",
+            header="tsne_1,tsne_2",
+            comments=""
+        )
+
+        return output_path
