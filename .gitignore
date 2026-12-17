@@ -222,4 +222,16 @@ __marimo__/
 # Streamlit
 .streamlit/secrets.toml
 
+# Model checkpoints & weights
 *.pt
+*.pth
+*.ckpt
+*.safetensors
+*.bin
+checkpoints/
+
+# Datasets
+data/
+
+# Jupyter clutter
+.ipynb_checkpoints/
