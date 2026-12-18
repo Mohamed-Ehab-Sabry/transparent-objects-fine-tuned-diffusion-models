@@ -21,8 +21,48 @@ import {
   type XaiMethodId,
 } from './modelConfig';
 
-const API_BASE = 'http://localhost:8000';
+// Override with VITE_API_BASE in frontend/.env (e.g. VITE_API_BASE=http://192.168.1.20:8000)
+const API_BASE: string = import.meta.env.VITE_API_BASE ?? 'http://localhost:8000';
 const FIXED_SEED = 42;
+
+/** Thrown when the server answered with an error status (so the backend *is* reachable). */
+class ApiError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.status = status;
+  }
+}
+
+/** FastAPI sends `detail` as a string, or as a list of validation errors. */
+function detailToText(detail: unknown, fallback: string): string {
+  if (typeof detail === 'string') return detail;
+  if (Array.isArray(detail)) {
+    return detail
+      .map((d) => `${(d?.loc ?? []).slice(1).join('.')}: ${d?.msg ?? 'invalid'}`)
+      .join('; ');
+  }
+  return fallback;
+}
+
+async function apiPost<T>(path: string, body: unknown): Promise<T> {
+  const res = await fetch(`${API_BASE}${path}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new ApiError(detailToText(err.detail, `Server error (${res.status})`), res.status);
+  }
+  return res.json() as Promise<T>;
+}
+
+interface BackendModel {
+  frontend_id: string;
+  available: boolean;
+  error: string | null;
+}
 
 interface ExplainResponse {
   xai_method: XaiMethodId;
@@ -81,6 +121,11 @@ export default function App() {
     autoregressive: 'ar_nade',
   });
   const [compareResults, setCompareResults] = useState<Record<string, string[]>>({});
+  const [compareErrors, setCompareErrors] = useState<Record<string, string>>({});
+
+  // Which models the backend actually has (from GET /models). Unknown until it answers.
+  const [modelStatus, setModelStatus] = useState<Record<string, BackendModel>>({});
+  const isUnavailable = (id: string) => modelStatus[id] !== undefined && !modelStatus[id].available;
 
   // XAI Inspector State
   const [activeXai, setActiveXai] = useState<XaiMethodId>('input_perturbation');
@@ -102,7 +147,24 @@ export default function App() {
     fetch(`${API_BASE}/health`)
       .then((res) => setBackendOnline(res.ok))
       .catch(() => setBackendOnline(false));
+    fetch(`${API_BASE}/models`)
+      .then((res) => (res.ok ? res.json() : []))
+      .then((list: BackendModel[]) =>
+        setModelStatus(Object.fromEntries(list.map((m) => [m.frontend_id, m])))
+      )
+      .catch(() => undefined);
   }, []);
+
+  // Network failure => backend offline. An HTTP error (501 "model not available", 422, ...) means it is up.
+  const reportError = (err: unknown, fallback: string) => {
+    if (err instanceof ApiError) {
+      setBackendOnline(true);
+      setErrorMsg(err.message);
+    } else {
+      setBackendOnline(false);
+      setErrorMsg(`Could not reach the API at ${API_BASE}. ${fallback}`);
+    }
+  };
 
   const handleFamilyChange = (fam: ModelFamily) => {
     setSelectedFamily(fam);
@@ -154,23 +216,12 @@ export default function App() {
     };
 
     try {
-      const res = await fetch(`${API_BASE}/generate`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-
-      if (!res.ok) {
-        const errData = await res.json().catch(() => ({}));
-        throw new Error(errData.detail || `Server error (${res.status})`);
-      }
-
-      const data = await res.json();
+      const data = await apiPost<{ images?: string[] }>('/generate', payload);
       setBackendOnline(true);
       setOutputImages(data.images || []);
-    } catch (err: any) {
-      setBackendOnline(false);
-      setErrorMsg(err.message || 'Failed to connect to FastAPI at http://localhost:8000');
+    } catch (err) {
+      setOutputImages([]);
+      reportError(err, 'Is the FastAPI server running?');
     } finally {
       setLoading(false);
     }
@@ -190,31 +241,25 @@ export default function App() {
     const isMuted = muteOverride ?? mutedChannel;
 
     try {
-      const res = await fetch(`${API_BASE}/explain`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          model_id: currentModel.id,
-          xai_method: methodId,
-          prompt,
-          latent_z: latentZ,
-          seed: FIXED_SEED,
-          target_class: selectedClass,
-          target_token: activeWord,
-          mute_channel: isMuted,
-          input_image: uploadedImage,
-        }),
+      const data = await apiPost<ExplainResponse>('/explain', {
+        model_id: currentModel.id,
+        xai_method: methodId,
+        prompt,
+        latent_z: latentZ,
+        latent_z2: latentZ2,
+        seed: FIXED_SEED,
+        seed_2: FIXED_SEED,
+        alpha,
+        target_class: selectedClass,
+        target_token: activeWord,
+        mute_channel: isMuted,
+        input_image: uploadedImage,
       });
-
-      if (!res.ok) {
-        const errData = await res.json().catch(() => ({}));
-        throw new Error(errData.detail || `XAI error (${res.status})`);
-      }
-
-      const data: ExplainResponse = await res.json();
+      setBackendOnline(true);
       setXaiResult(data);
-    } catch (err: any) {
-      setErrorMsg(err.message || 'Failed to run XAI endpoint');
+    } catch (err) {
+      setXaiResult(null);
+      reportError(err, 'XAI request failed.');
     } finally {
       setXaiLoading(false);
     }
@@ -224,37 +269,32 @@ export default function App() {
   const handleRunComparison = async () => {
     setLoading(true);
     setErrorMsg(null);
+    setCompareErrors({});
 
     try {
-      const res = await fetch(`${API_BASE}/compare`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          selected_models: compareSelection,
-          prompt,
-          latent_z: latentZ,
-          latent_z2: latentZ2,
-          seed: FIXED_SEED,
-          seed_2: FIXED_SEED,
-          alpha,
-          target_class: selectedClass,
-          cycle_from: cycleFrom,
-          cycle_to: cycleTo,
-          input_image: uploadedImage,
-        }),
+      const data = await apiPost<{
+        results?: Record<string, string[]>;
+        errors?: Record<string, string>;
+      }>('/compare', {
+        selected_models: compareSelection,
+        prompt,
+        latent_z: latentZ,
+        latent_z2: latentZ2,
+        seed: FIXED_SEED,
+        seed_2: FIXED_SEED,
+        alpha,
+        target_class: selectedClass,
+        cycle_from: cycleFrom,
+        cycle_to: cycleTo,
+        input_image: uploadedImage,
       });
-
-      if (!res.ok) {
-        const errData = await res.json().catch(() => ({}));
-        throw new Error(errData.detail || `Comparison endpoint error (${res.status})`);
-      }
-
-      const data = await res.json();
       setBackendOnline(true);
       setCompareResults(data.results || {});
-    } catch (err: any) {
-      setBackendOnline(false);
-      setErrorMsg(err.message || 'Failed to reach /compare endpoint');
+      setCompareErrors(data.errors || {});
+    } catch (err) {
+      setCompareResults({});
+      setCompareErrors({});
+      reportError(err, 'Is the FastAPI server running?');
     } finally {
       setLoading(false);
     }
@@ -369,12 +409,19 @@ export default function App() {
                   {familyModels.map((m) => (
                     <option key={m.id} value={m.id}>
                       {m.name}
+                      {isUnavailable(m.id) ? ' (not available)' : ''}
                     </option>
                   ))}
                 </select>
                 <p className="text-xs text-slate-400 mt-2 leading-relaxed">
                   {currentModel.description}
                 </p>
+                {isUnavailable(currentModel.id) && (
+                  <p className="mt-2 text-xs text-amber-300 bg-amber-500/10 border border-amber-500/40 rounded-lg px-3 py-2 flex items-center gap-2">
+                    <AlertCircle className="w-4 h-4 shrink-0" />
+                    {currentModel.name} is not currently available on the server.
+                  </p>
+                )}
               </div>
             </div>
 
@@ -962,6 +1009,7 @@ export default function App() {
                       {options.map((opt) => (
                         <option key={opt.id} value={opt.id}>
                           {opt.name}
+                          {isUnavailable(opt.id) ? ' (not available)' : ''}
                         </option>
                       ))}
                     </select>
@@ -969,6 +1017,12 @@ export default function App() {
 
                   {/* Output Image Frame */}
                   <div className="aspect-square rounded-lg bg-slate-950/60 border border-slate-800 overflow-hidden">
+                    {compareErrors[family] && (
+                      <div className="h-full p-3 flex flex-col items-center justify-center gap-2 text-center text-xs text-amber-300">
+                        <AlertCircle className="w-5 h-5 shrink-0" />
+                        {compareErrors[family]}
+                      </div>
+                    )}
                     {imgs.length === 1 && (
                       <img
                         src={imgs[0]}

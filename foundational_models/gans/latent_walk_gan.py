@@ -248,8 +248,7 @@ class LatentWalkGAN:
             "optimizer_d": self.opt_d.state_dict(),
         }, path)
 
-    def load_checkpoint(self, path):
-        checkpoint = torch.load(path, map_location=self.device, weights_only=True)
+    def load_checkpoint(self, checkpoint):
         self.generator.load_state_dict(checkpoint["generator"])
         self.discriminator.load_state_dict(checkpoint["discriminator"])
         self.opt_g.load_state_dict(checkpoint["optimizer_g"])

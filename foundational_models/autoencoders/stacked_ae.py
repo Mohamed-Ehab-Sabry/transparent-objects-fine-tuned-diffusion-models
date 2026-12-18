@@ -157,7 +157,6 @@ class StackedAutoencoder(nn.Module):
     def save_checkpoint(self, path):
         torch.save({"model": self.state_dict(), "optimizer": self.optimizer.state_dict()}, path)
 
-    def load_checkpoint(self, path):
-        checkpoint = torch.load(path, map_location=self.device, weights_only=True)
+    def load_checkpoint(self, checkpoint):
         self.load_state_dict(checkpoint["model"])
         self.optimizer.load_state_dict(checkpoint["optimizer"])

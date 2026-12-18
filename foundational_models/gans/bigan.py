@@ -1,107 +1,173 @@
+import os
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
-from torch.utils.data import TensorDataset, DataLoader
-import math
+import matplotlib.pyplot as plt
+from torchvision.utils import make_grid
+from tqdm.auto import tqdm
 
 class BiGANEncoder(nn.Module):
-  def __init__(self, input_shape: tuple[int, ...], latent_dim: int, hidden_dims=(512, 256)):
+    """Encodes input image x (3x128x128) into latent vector z = E(x)."""
+    def __init__(self, input_shape: tuple[int, int, int] = (3, 128, 128), latent_dim: int = 128, base_channels: int = 32):
         super().__init__()
         self.input_shape = input_shape
         self.latent_dim = latent_dim
-        self.hidden_dims = hidden_dims
-        flat_dim = math.prod(input_shape)
 
-        layers = [nn.Flatten()]
-        in_dim = flat_dim
-        for h_dim in hidden_dims:
-            layers.extend([
-                nn.Linear(in_dim, h_dim),
-                nn.LayerNorm(h_dim),
-                nn.LeakyReLU(0.2, inplace=True),
-            ])
-            in_dim = h_dim
-        layers.append(nn.Linear(in_dim, latent_dim))
-        self.net = nn.Sequential(*layers)
+        # 128x128 -> 64 -> 32 -> 16 -> 8 -> 4 -> 1x1
+        self.conv = nn.Sequential(
+            nn.Conv2d(input_shape[0], base_channels, 4, stride=2, padding=1, bias=False),
+            nn.LeakyReLU(0.2, inplace=True),
 
-  def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.net(x)
+            nn.Conv2d(base_channels, base_channels * 2, 4, stride=2, padding=1, bias=False),
+            nn.BatchNorm2d(base_channels * 2),
+            nn.LeakyReLU(0.2, inplace=True),
+
+            nn.Conv2d(base_channels * 2, base_channels * 4, 4, stride=2, padding=1, bias=False),
+            nn.BatchNorm2d(base_channels * 4),
+            nn.LeakyReLU(0.2, inplace=True),
+
+            nn.Conv2d(base_channels * 4, base_channels * 8, 4, stride=2, padding=1, bias=False),
+            nn.BatchNorm2d(base_channels * 8),
+            nn.LeakyReLU(0.2, inplace=True),
+
+            nn.Conv2d(base_channels * 8, base_channels * 16, 4, stride=2, padding=1, bias=False),
+            nn.BatchNorm2d(base_channels * 16),
+            nn.LeakyReLU(0.2, inplace=True),
+
+            nn.Conv2d(base_channels * 16, 512, 4, stride=1, padding=0, bias=False),
+            nn.LeakyReLU(0.2, inplace=True),
+        )
+        self.fc = nn.Linear(512, latent_dim)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        feat = self.conv(x).view(x.size(0), -1)
+        return self.fc(feat)
+
+
 
 class BiGANDecoder(nn.Module):
-    def __init__(self,latent_dim:int, input_shape:tuple[int,...],
-                hidden_dims=(256, 512),output_activation: str | None = "tanh"):
+    """Generator G(z): maps latent vector z back to image space (3x128x128)."""
+    def __init__(
+        self,
+        latent_dim: int = 128,
+        input_shape: tuple[int, int, int] = (3, 128, 128),
+        base_channels: int = 32,
+        output_activation: str | None = "tanh",
+    ):
         super().__init__()
         self.latent_dim = latent_dim
         self.input_shape = input_shape
-        self.hidden_dims = hidden_dims
         self.output_activation = output_activation
-        flat_dim=math.prod(input_shape)
 
-        layers = []
-        in_dim = latent_dim
-        for h_dim in hidden_dims:
-            layers.extend([
-                nn.Linear(in_dim, h_dim),
-                nn.LayerNorm(h_dim),
-                nn.LeakyReLU(0.2, inplace=True),
-            ])
-            in_dim = h_dim
-        layers.append(nn.Linear(in_dim, flat_dim))
+        self.fc = nn.Sequential(
+            nn.Linear(latent_dim, base_channels * 16 * 4 * 4, bias=False),
+            nn.BatchNorm1d(base_channels * 16 * 4 * 4),
+            nn.ReLU(inplace=True),
+        )
+
+        # 4x4 -> 8 -> 16 -> 32 -> 64 -> 128x128
+        layers = [
+            nn.ConvTranspose2d(base_channels * 16, base_channels * 8, 4, stride=2, padding=1, bias=False),
+            nn.BatchNorm2d(base_channels * 8),
+            nn.ReLU(inplace=True),
+
+            nn.ConvTranspose2d(base_channels * 8, base_channels * 4, 4, stride=2, padding=1, bias=False),
+            nn.BatchNorm2d(base_channels * 4),
+            nn.ReLU(inplace=True),
+
+            nn.ConvTranspose2d(base_channels * 4, base_channels * 2, 4, stride=2, padding=1, bias=False),
+            nn.BatchNorm2d(base_channels * 2),
+            nn.ReLU(inplace=True),
+
+            nn.ConvTranspose2d(base_channels * 2, base_channels, 4, stride=2, padding=1, bias=False),
+            nn.BatchNorm2d(base_channels),
+            nn.ReLU(inplace=True),
+
+            nn.ConvTranspose2d(base_channels, input_shape[0], 4, stride=2, padding=1, bias=False),
+        ]
+
         if output_activation == "tanh":
-                layers.append(nn.Tanh())       # For data scaled to [-1, 1]
+            layers.append(nn.Tanh())
         elif output_activation == "sigmoid":
-                layers.append(nn.Sigmoid())    # For data scaled to [0, 1]
-        self.net=nn.Sequential(*layers)
+            layers.append(nn.Sigmoid())
+
+        self.deconv = nn.Sequential(*layers)
 
     def forward(self, z: torch.Tensor) -> torch.Tensor:
-            out= self.net(z)
-            return out.view(z.size(0),*self.input_shape)
-    
-class BiGANDiscriminator(nn.Module):
-    """Evaluates joint pairs (x, z) and outputs real/fake logits."""
-    def __init__(self, input_shape: tuple[int, ...], latent_dim: int, hidden_dims=(512, 256)):
-        super().__init__()
-        flat_dim = math.prod(input_shape)
-        self.flatten = nn.Flatten()
+        x = self.fc(z).view(z.size(0), -1, 4, 4)
+        return self.deconv(x)
 
-        layers = []
-        in_dim = flat_dim + latent_dim
-        for h_dim in hidden_dims:
-            layers.extend([
-                nn.Linear(in_dim, h_dim),
-                nn.LeakyReLU(0.2, inplace=True),
-                nn.Dropout(0.2),
-            ])
-            in_dim = h_dim
-        layers.append(nn.Linear(in_dim, 1))
-        self.net = nn.Sequential(*layers)
+
+class BiGANDiscriminator(nn.Module):
+    """Joint Discriminator D(x, z): distinguishes (x, E(x)) from (G(z), z)."""
+    def __init__(self, input_shape: tuple[int, int, int] = (3, 128, 128), latent_dim: int = 128, base_channels: int = 32):
+        super().__init__()
+        # Image pathway D_x(x) -> 512-d vector
+        self.x_net = nn.Sequential(
+            nn.Conv2d(input_shape[0], base_channels, 4, stride=2, padding=1, bias=False),
+            nn.LeakyReLU(0.2, inplace=True),
+
+            nn.Conv2d(base_channels, base_channels * 2, 4, stride=2, padding=1, bias=False),
+            nn.BatchNorm2d(base_channels * 2),
+            nn.LeakyReLU(0.2, inplace=True),
+
+            nn.Conv2d(base_channels * 2, base_channels * 4, 4, stride=2, padding=1, bias=False),
+            nn.BatchNorm2d(base_channels * 4),
+            nn.LeakyReLU(0.2, inplace=True),
+
+            nn.Conv2d(base_channels * 4, base_channels * 8, 4, stride=2, padding=1, bias=False),
+            nn.BatchNorm2d(base_channels * 8),
+            nn.LeakyReLU(0.2, inplace=True),
+
+            nn.Conv2d(base_channels * 8, base_channels * 16, 4, stride=2, padding=1, bias=False),
+            nn.BatchNorm2d(base_channels * 16),
+            nn.LeakyReLU(0.2, inplace=True),
+
+            nn.Conv2d(base_channels * 16, 512, 4, stride=1, padding=0, bias=False),
+            nn.LeakyReLU(0.2, inplace=True),
+        )
+
+        # Latent pathway D_z(z) -> 512-d vector
+        self.z_net = nn.Sequential(
+            nn.Linear(latent_dim, 512),
+            nn.LeakyReLU(0.2, inplace=True),
+            nn.Dropout(0.2),
+        )
+
+        # Joint classifier D_xz([D_x(x), D_z(z)]) -> logit
+        self.joint_net = nn.Sequential(
+            nn.Linear(1024, 512),
+            nn.LeakyReLU(0.2, inplace=True),
+            nn.Dropout(0.2),
+            nn.Linear(512, 1),
+        )
 
     def forward(self, x: torch.Tensor, z: torch.Tensor) -> torch.Tensor:
-        x_flat = self.flatten(x)
-        xz = torch.cat([x_flat, z], dim=1)
-        return self.net(xz)
+        x_feat = self.x_net(x).view(x.size(0), -1)
+        z_feat = self.z_net(z)
+        joint = torch.cat((x_feat, z_feat), dim=1)
+        return self.joint_net(joint)
 
 
-    
+
 class BiGAN(nn.Module):
-    """Dimension-agnostic Bidirectional GAN."""
+    """Bidirectional GAN with joint (G, E) vs D training, visualization, and checkpointing."""
     def __init__(
-        self, 
-        input_shape: tuple[int, ...],
-        latent_dim: int = 64,
-        hidden_dims: tuple[int, ...] = (512, 256),
-        output_activation: str | None = None,
+        self,
+        input_shape: tuple[int, int, int] = (3, 128, 128),
+        latent_dim: int = 128,
+        base_channels: int = 32,
+        output_activation: str | None = "tanh",
         lr: float = 2e-4,
-        device: str = "cpu",
+        device: str = "cuda",
     ):
         super().__init__()
         self.input_shape = input_shape
         self.latent_dim = latent_dim
-        self.device = torch.device(device)
+        self.device = torch.device(device if torch.cuda.is_available() else "cpu")
 
-        self.E = BiGANEncoder(input_shape, latent_dim, hidden_dims).to(self.device)
-        self.G = BiGANDecoder(latent_dim, input_shape, hidden_dims[::-1], output_activation).to(self.device)
-        self.D = BiGANDiscriminator(input_shape, latent_dim, hidden_dims).to(self.device)
+        self.E = BiGANEncoder(input_shape, latent_dim, base_channels).to(self.device)
+        self.G = BiGANDecoder(latent_dim, input_shape, base_channels, output_activation).to(self.device)
+        self.D = BiGANDiscriminator(input_shape, latent_dim, base_channels).to(self.device)
 
         # G and E are optimized jointly against D
         self.opt_GE = torch.optim.Adam(
@@ -116,10 +182,10 @@ class BiGAN(nn.Module):
         real_x = real_x.to(self.device)
         batch_size = real_x.size(0)
 
-        real_labels = torch.ones(batch_size, 1, device=self.device)
-        fake_labels = torch.zeros(batch_size, 1, device=self.device)
+        real_targets_d = torch.full((batch_size, 1), 0.9, device=self.device)
+        real_targets_g = torch.ones(batch_size, 1, device=self.device)
+        fake_targets = torch.zeros(batch_size, 1, device=self.device)
 
-        # Sample prior z ~ N(0, I)
         z_prior = torch.randn(batch_size, self.latent_dim, device=self.device)
 
         # 1. Update Discriminator D: maximize log D(x, E(x)) + log(1 - D(G(z), z))
@@ -130,7 +196,7 @@ class BiGAN(nn.Module):
 
         d_real = self.D(real_x, z_enc)
         d_fake = self.D(fake_x, z_prior)
-        loss_D = self.criterion(d_real, real_labels) + self.criterion(d_fake, fake_labels)
+        loss_D = self.criterion(d_real, real_targets_d) + self.criterion(d_fake, fake_targets)
         loss_D.backward()
         self.opt_D.step()
 
@@ -141,33 +207,98 @@ class BiGAN(nn.Module):
 
         d_real = self.D(real_x, z_enc)
         d_fake = self.D(fake_x, z_prior)
-        # Fool D into classifying (real_x, E(real_x)) as fake and (G(z), z) as real
-        loss_GE = self.criterion(d_real, fake_labels) + self.criterion(d_fake, real_labels)
+        loss_GE = self.criterion(d_real, fake_targets) + self.criterion(d_fake, real_targets_g)
         loss_GE.backward()
         self.opt_GE.step()
 
         return {"loss_D": loss_D.item(), "loss_GE": loss_GE.item()}
 
-    def fit(self, dataloader, epochs=20):
+    def fit(
+        self,
+        dataloader,
+        epochs: int = 30,
+        save_dir: str = "/kaggle/working/bigan_outputs",
+        num_saves: int = 5,
+        ckpt_interval: int = 10,
+        samples: int = 5,
+    ):
+        img_dir = os.path.join(save_dir, "images")
+        ckpt_dir = os.path.join(save_dir, "checkpoints")
+        os.makedirs(img_dir, exist_ok=True)
+        os.makedirs(ckpt_dir, exist_ok=True)
+
+        # Fixed noise for a clean (samples x samples) grid across epochs
+        fixed_z = torch.randn(samples * samples, self.latent_dim, device=self.device)
+
         self.train()
-        for epoch in range(epochs):
+        ge_losses, d_losses = [], []
+
+        for epoch in tqdm(range(epochs)):
             running_loss_D = 0.0
             running_loss_GE = 0.0
             for batch in dataloader:
-                # Handle cases where dataloader returns (data, targets)
                 real_x = batch[0] if isinstance(batch, (list, tuple)) else batch
                 losses = self.train_step(real_x)
                 running_loss_D += losses["loss_D"]
                 running_loss_GE += losses["loss_GE"]
-            
+
             avg_loss_D = running_loss_D / len(dataloader)
             avg_loss_GE = running_loss_GE / len(dataloader)
+            d_losses.append(avg_loss_D)
+            ge_losses.append(avg_loss_GE)
             print(f"Epoch [{epoch+1}/{epochs}] | Loss D: {avg_loss_D:.4f} | Loss GE: {avg_loss_GE:.4f}")
+
+            # 1. Generate, plot, and save images every `num_saves` epochs
+            if (epoch + 1) % num_saves == 0:
+                self.eval()
+                fake_imgs = self.generate(z=fixed_z).detach().cpu()
+                grid = make_grid(fake_imgs, nrow=samples, normalize=True, value_range=(-1, 1))
+
+                fig, ax = plt.subplots(figsize=(samples * 2, samples * 2))
+                ax.imshow(grid.permute(1, 2, 0).numpy())
+                ax.set_title(f"BiGAN Generated Samples - Epoch {epoch+1}")
+                ax.axis("off")
+
+                img_path = os.path.join(img_dir, f"bigan_epoch_{epoch+1:03d}.png")
+                plt.savefig(img_path, bbox_inches="tight", dpi=150)
+                plt.show()
+                plt.close(fig)
+                self.train()  # Restore training mode for BatchNorm
+
+            # 2. Save model checkpoint every `ckpt_interval` epochs
+            if (epoch + 1) % ckpt_interval == 0:
+                ckpt_path = os.path.join(ckpt_dir, f"bigan_model_epoch_{epoch+1:03d}.pt")
+                torch.save(
+                    {
+                        "epoch": epoch + 1,
+                        "model_state_dict": self.state_dict(),
+                        "opt_GE_state_dict": self.opt_GE.state_dict(),
+                        "opt_D_state_dict": self.opt_D.state_dict(),
+                        "ge_losses": ge_losses,
+                        "d_losses": d_losses,
+                    },
+                    ckpt_path,
+                )
+                print(f"Saved BiGAN checkpoint -> {ckpt_path}")
+
+        return ge_losses, d_losses
 
     @torch.no_grad()
     def encode(self, x: torch.Tensor) -> torch.Tensor:
+        self.E.eval()
         return self.E(x.to(self.device))
 
     @torch.no_grad()
     def reconstruct(self, x: torch.Tensor) -> torch.Tensor:
+        self.E.eval()
+        self.G.eval()
         return self.G(self.E(x.to(self.device)))
+
+    @torch.no_grad()
+    def generate(self, num_samples: int = 16, z: torch.Tensor | None = None) -> torch.Tensor:
+        self.G.eval()
+        if z is None:
+            z = torch.randn(num_samples, self.latent_dim, device=self.device)
+        else:
+            z = z.to(self.device)
+        return self.G(z)
