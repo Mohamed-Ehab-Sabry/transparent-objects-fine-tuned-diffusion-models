@@ -4,13 +4,13 @@ export type ModelFamily = 'diffusion' | 'gans' | 'autoencoders' | 'autoregressiv
 
 export type InputMode =
   | 'text_prompt'      // Fine-tuned Diffusion
-  | 'seed_only'        // Direct, FVSBN, NADE, VAE, Vanilla GAN, BiGAN, CoGAN
+  | 'seed_only'        // Direct, FVSBN, NADE, VAE, Vanilla GAN, BiGAN
   | 'class_seed'       // Conditional GAN (cup, bottle, bowl, prism, other)
   | 'two_seeds'        // Latent Space Walk GAN (Seed 1, Seed 2 + Alpha)
   | 'image_to_image'   // Vanilla, Denoising, Sparse, Stacked, Contractive AE
   | 'cycle_image';     // CycleGAN (Image + Class A <-> Class B toggle)
 
-export type OutputMode = 'single' | 'dual_cogan' | 'before_after';
+export type OutputMode = 'single' | 'before_after';
 
 export type XaiMethodId =
   | 'input_perturbation' // General (Works on ALL models)
@@ -79,7 +79,7 @@ export const MODELS: ModelSpec[] = [
     supportedXai: ['input_perturbation', 'cross_attention', 'channel_ablation'],
   },
 
-  // 2. GANs
+  // 2. GANs  (CoGAN removed)
   {
     id: 'vanilla_gan',
     name: 'Vanilla GAN',
@@ -105,15 +105,6 @@ export const MODELS: ModelSpec[] = [
     inputMode: 'seed_only',
     outputMode: 'single',
     description: 'Generates transparent objects from noise while learning an inverse encoder mapping.',
-    supportedXai: ['input_perturbation', 'grad_cam', 'latent_traversal'],
-  },
-  {
-    id: 'cogan',
-    name: 'CoGAN (Coupled GAN)',
-    family: 'gans',
-    inputMode: 'seed_only',
-    outputMode: 'dual_cogan',
-    description: 'Generates two coupled domain images simultaneously from one shared noise seed.',
     supportedXai: ['input_perturbation', 'grad_cam', 'latent_traversal'],
   },
   {

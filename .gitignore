@@ -214,6 +214,7 @@ tempCodeRunnerFile.py
 # PyPI configuration file
 .pypirc
 
+Wieghts/
 # Marimo
 marimo/_static/
 marimo/_lsp/
@@ -222,4 +223,16 @@ __marimo__/
 # Streamlit
 .streamlit/secrets.toml
 
+# Model checkpoints & weights
 *.pt
+*.pth
+*.ckpt
+*.safetensors
+*.bin
+checkpoints/
+
+# Datasets
+data/
+
+# Jupyter clutter
+.ipynb_checkpoints/

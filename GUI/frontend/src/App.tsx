@@ -1,5 +1,5 @@
 // frontend/src/App.tsx
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useCallback } from 'react';
 import {
   Layers,
   Shuffle,
@@ -12,6 +12,7 @@ import {
   Grid,
   CheckCircle2,
   AlertCircle,
+  Bot,
 } from 'lucide-react';
 import {
   MODELS,
@@ -20,47 +21,15 @@ import {
   type ModelFamily,
   type XaiMethodId,
 } from './modelConfig';
+import AgentTab from './AgentTab';
 
-// Override with VITE_API_BASE in frontend/.env (e.g. VITE_API_BASE=http://192.168.1.20:8000)
-const API_BASE: string = import.meta.env.VITE_API_BASE ?? 'http://localhost:8000';
+const API_BASE = 'http://localhost:8000';
 const FIXED_SEED = 42;
 
-/** Thrown when the server answered with an error status (so the backend *is* reachable). */
-class ApiError extends Error {
-  status: number;
-  constructor(message: string, status: number) {
-    super(message);
-    this.status = status;
-  }
-}
-
-/** FastAPI sends `detail` as a string, or as a list of validation errors. */
-function detailToText(detail: unknown, fallback: string): string {
-  if (typeof detail === 'string') return detail;
-  if (Array.isArray(detail)) {
-    return detail
-      .map((d) => `${(d?.loc ?? []).slice(1).join('.')}: ${d?.msg ?? 'invalid'}`)
-      .join('; ');
-  }
-  return fallback;
-}
-
-async function apiPost<T>(path: string, body: unknown): Promise<T> {
-  const res = await fetch(`${API_BASE}${path}`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-  });
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new ApiError(detailToText(err.detail, `Server error (${res.status})`), res.status);
-  }
-  return res.json() as Promise<T>;
-}
-
-interface BackendModel {
-  frontend_id: string;
-  available: boolean;
+// Per-model status reported by the backend (GET /models)
+interface ModelStatus {
+  status: 'ready' | 'pending' | 'missing' | 'error';
+  weights_path: string;
   error: string | null;
 }
 
@@ -83,7 +52,7 @@ function sampleStandardNormal(): number {
 
 export default function App() {
   // Navigation & Backend Connection Status
-  const [activeTab, setActiveTab] = useState<'studio' | 'compare'>('studio');
+  const [activeTab, setActiveTab] = useState<'studio' | 'compare' | 'agent'>('studio');
   const [backendOnline, setBackendOnline] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -100,7 +69,8 @@ export default function App() {
   );
 
   // Dynamic Input States (Standard Normal Latent z in [-3, 3])
-  const [prompt, setPrompt] = useState('A transparent crystal cup on a wooden table');
+  const [prompt, setPrompt] = useState('a clear glass bottle sitting on a wooden table by a window');
+  const [seed, setSeed] = useState<number>(FIXED_SEED);
   const [latentZ, setLatentZ] = useState<number>(0.45);
   const [latentZ2, setLatentZ2] = useState<number>(-1.25);
   const [alpha, setAlpha] = useState<number>(0.5);
@@ -121,11 +91,6 @@ export default function App() {
     autoregressive: 'ar_nade',
   });
   const [compareResults, setCompareResults] = useState<Record<string, string[]>>({});
-  const [compareErrors, setCompareErrors] = useState<Record<string, string>>({});
-
-  // Which models the backend actually has (from GET /models). Unknown until it answers.
-  const [modelStatus, setModelStatus] = useState<Record<string, BackendModel>>({});
-  const isUnavailable = (id: string) => modelStatus[id] !== undefined && !modelStatus[id].available;
 
   // XAI Inspector State
   const [activeXai, setActiveXai] = useState<XaiMethodId>('input_perturbation');
@@ -134,6 +99,31 @@ export default function App() {
   const [selectedToken, setSelectedToken] = useState<string>('transparent');
   const [mutedChannel, setMutedChannel] = useState<boolean>(false);
   const [xaiLoading, setXaiLoading] = useState(false);
+
+  // Which models actually have weights on the server
+  const [modelStatus, setModelStatus] = useState<Record<string, ModelStatus>>({});
+  const refreshStatus = useCallback(async () => {
+    try {
+      const res = await fetch(`${API_BASE}/models`);
+      if (!res.ok) return;
+      const list = await res.json();
+      const next: Record<string, ModelStatus> = {};
+      for (const m of list) {
+        if (m.frontend_id) {
+          next[m.frontend_id] = {
+            status: m.status,
+            weights_path: m.weights_path,
+            error: m.error ?? null,
+          };
+        }
+      }
+      setModelStatus(next);
+    } catch {
+      /* backend offline: the health badge already shows it */
+    }
+  }, []);
+  const isUnavailable = (id: string) =>
+    modelStatus[id]?.status === 'missing' || modelStatus[id]?.status === 'error';
 
   const compareNeedsImage = useMemo(() => {
     return Object.values(compareSelection).some((id) => {
@@ -147,24 +137,13 @@ export default function App() {
     fetch(`${API_BASE}/health`)
       .then((res) => setBackendOnline(res.ok))
       .catch(() => setBackendOnline(false));
-    fetch(`${API_BASE}/models`)
-      .then((res) => (res.ok ? res.json() : []))
-      .then((list: BackendModel[]) =>
-        setModelStatus(Object.fromEntries(list.map((m) => [m.frontend_id, m])))
-      )
-      .catch(() => undefined);
-  }, []);
+    refreshStatus();
+  }, [refreshStatus]);
 
-  // Network failure => backend offline. An HTTP error (501 "model not available", 422, ...) means it is up.
-  const reportError = (err: unknown, fallback: string) => {
-    if (err instanceof ApiError) {
-      setBackendOnline(true);
-      setErrorMsg(err.message);
-    } else {
-      setBackendOnline(false);
-      setErrorMsg(`Could not reach the API at ${API_BASE}. ${fallback}`);
-    }
-  };
+  // Re-check which weights exist when the model or tab changes (so freshly uploaded weights show up)
+  useEffect(() => {
+    refreshStatus();
+  }, [selectedModelId, activeTab, refreshStatus]);
 
   const handleFamilyChange = (fam: ModelFamily) => {
     setSelectedFamily(fam);
@@ -206,8 +185,8 @@ export default function App() {
       prompt,
       latent_z: latentZ,
       latent_z2: latentZ2,
-      seed: FIXED_SEED,
-      seed_2: FIXED_SEED,
+      seed,
+      seed_2: seed,
       alpha,
       target_class: selectedClass,
       cycle_from: cycleFrom,
@@ -216,12 +195,23 @@ export default function App() {
     };
 
     try {
-      const data = await apiPost<{ images?: string[] }>('/generate', payload);
+      const res = await fetch(`${API_BASE}/generate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData.detail || `Server error (${res.status})`);
+      }
+
+      const data = await res.json();
       setBackendOnline(true);
       setOutputImages(data.images || []);
-    } catch (err) {
-      setOutputImages([]);
-      reportError(err, 'Is the FastAPI server running?');
+    } catch (err: any) {
+      setBackendOnline(false);
+      setErrorMsg(err.message || 'Failed to connect to FastAPI at http://localhost:8000');
     } finally {
       setLoading(false);
     }
@@ -241,25 +231,31 @@ export default function App() {
     const isMuted = muteOverride ?? mutedChannel;
 
     try {
-      const data = await apiPost<ExplainResponse>('/explain', {
-        model_id: currentModel.id,
-        xai_method: methodId,
-        prompt,
-        latent_z: latentZ,
-        latent_z2: latentZ2,
-        seed: FIXED_SEED,
-        seed_2: FIXED_SEED,
-        alpha,
-        target_class: selectedClass,
-        target_token: activeWord,
-        mute_channel: isMuted,
-        input_image: uploadedImage,
+      const res = await fetch(`${API_BASE}/explain`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model_id: currentModel.id,
+          xai_method: methodId,
+          prompt,
+          latent_z: latentZ,
+          seed,
+          target_class: selectedClass,
+          target_token: activeWord,
+          mute_channel: isMuted,
+          input_image: uploadedImage,
+        }),
       });
-      setBackendOnline(true);
+
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData.detail || `XAI error (${res.status})`);
+      }
+
+      const data: ExplainResponse = await res.json();
       setXaiResult(data);
-    } catch (err) {
-      setXaiResult(null);
-      reportError(err, 'XAI request failed.');
+    } catch (err: any) {
+      setErrorMsg(err.message || 'Failed to run XAI endpoint');
     } finally {
       setXaiLoading(false);
     }
@@ -269,32 +265,39 @@ export default function App() {
   const handleRunComparison = async () => {
     setLoading(true);
     setErrorMsg(null);
-    setCompareErrors({});
 
     try {
-      const data = await apiPost<{
-        results?: Record<string, string[]>;
-        errors?: Record<string, string>;
-      }>('/compare', {
-        selected_models: compareSelection,
-        prompt,
-        latent_z: latentZ,
-        latent_z2: latentZ2,
-        seed: FIXED_SEED,
-        seed_2: FIXED_SEED,
-        alpha,
-        target_class: selectedClass,
-        cycle_from: cycleFrom,
-        cycle_to: cycleTo,
-        input_image: uploadedImage,
+      const res = await fetch(`${API_BASE}/compare`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          selected_models: compareSelection,
+          prompt,
+          latent_z: latentZ,
+          latent_z2: latentZ2,
+          seed,
+          seed_2: seed,
+          alpha,
+          target_class: selectedClass,
+          cycle_from: cycleFrom,
+          cycle_to: cycleTo,
+          input_image: uploadedImage,
+        }),
       });
+
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData.detail || `Comparison endpoint error (${res.status})`);
+      }
+
+      const data = await res.json();
       setBackendOnline(true);
       setCompareResults(data.results || {});
-      setCompareErrors(data.errors || {});
-    } catch (err) {
-      setCompareResults({});
-      setCompareErrors({});
-      reportError(err, 'Is the FastAPI server running?');
+      const failed = Object.values(data.errors || {}) as string[];
+      if (failed.length) setErrorMsg(failed.join(' | '));
+    } catch (err: any) {
+      setBackendOnline(false);
+      setErrorMsg(err.message || 'Failed to reach /compare endpoint');
     } finally {
       setLoading(false);
     }
@@ -321,32 +324,38 @@ export default function App() {
           <div className="flex bg-slate-950 p-1 rounded-lg border border-slate-800">
             <button
               onClick={() => setActiveTab('studio')}
-              className={`px-3 py-1.5 rounded-md text-sm font-medium flex items-center gap-2 transition ${
-                activeTab === 'studio'
-                  ? 'bg-cyan-500 text-slate-950 font-semibold'
-                  : 'text-slate-400 hover:text-white'
-              }`}
+              className={`px-3 py-1.5 rounded-md text-sm font-medium flex items-center gap-2 transition ${activeTab === 'studio'
+                ? 'bg-cyan-500 text-slate-950 font-semibold'
+                : 'text-slate-400 hover:text-white'
+                }`}
             >
               <Sliders className="w-4 h-4" /> Studio
             </button>
             <button
               onClick={() => setActiveTab('compare')}
-              className={`px-3 py-1.5 rounded-md text-sm font-medium flex items-center gap-2 transition ${
-                activeTab === 'compare'
-                  ? 'bg-cyan-500 text-slate-950 font-semibold'
-                  : 'text-slate-400 hover:text-white'
-              }`}
+              className={`px-3 py-1.5 rounded-md text-sm font-medium flex items-center gap-2 transition ${activeTab === 'compare'
+                ? 'bg-cyan-500 text-slate-950 font-semibold'
+                : 'text-slate-400 hover:text-white'
+                }`}
             >
               <Grid className="w-4 h-4" /> Compare 4 Families
+            </button>
+            <button
+              onClick={() => setActiveTab('agent')}
+              className={`px-3 py-1.5 rounded-md text-sm font-medium flex items-center gap-2 transition ${activeTab === 'agent'
+                ? 'bg-cyan-500 text-slate-950 font-semibold'
+                : 'text-slate-400 hover:text-white'
+                }`}
+            >
+              <Bot className="w-4 h-4" /> Agent
             </button>
           </div>
 
           <div
-            className={`px-3 py-1.5 rounded-lg text-xs font-semibold border flex items-center gap-1.5 ${
-              backendOnline
-                ? 'bg-emerald-500/10 border-emerald-500/40 text-emerald-400'
-                : 'bg-rose-500/10 border-rose-500/40 text-rose-300'
-            }`}
+            className={`px-3 py-1.5 rounded-lg text-xs font-semibold border flex items-center gap-1.5 ${backendOnline
+              ? 'bg-emerald-500/10 border-emerald-500/40 text-emerald-400'
+              : 'bg-rose-500/10 border-rose-500/40 text-rose-300'
+              }`}
           >
             <Server className="w-3.5 h-3.5" />
             {backendOnline ? 'FastAPI Connected' : 'FastAPI Offline'}
@@ -364,8 +373,10 @@ export default function App() {
         </div>
       )}
 
-      {/* TAB 1: SINGLE MODEL & XAI STUDIO */}
-      {activeTab === 'studio' ? (
+      {/* TAB 3: GEMINI IMAGE AGENT */}
+      {activeTab === 'agent' ? (
+        <AgentTab apiBase={API_BASE} />
+      ) : /* TAB 1: SINGLE MODEL & XAI STUDIO */ activeTab === 'studio' ? (
         <main className="flex-1 max-w-7xl w-full mx-auto p-6 grid grid-cols-1 lg:grid-cols-12 gap-6">
           {/* LEFT PANEL: MODEL SELECTOR & DYNAMIC INPUT FORM (4 Cols) */}
           <section className="lg:col-span-4 space-y-5">
@@ -387,11 +398,10 @@ export default function App() {
                   <button
                     key={fam}
                     onClick={() => handleFamilyChange(fam)}
-                    className={`px-3 py-2 rounded-lg text-xs font-medium border text-left transition ${
-                      selectedFamily === fam
-                        ? 'bg-cyan-500/15 border-cyan-400 text-cyan-300'
-                        : 'bg-slate-950 border-slate-800 text-slate-400 hover:border-slate-700'
-                    }`}
+                    className={`px-3 py-2 rounded-lg text-xs font-medium border text-left transition ${selectedFamily === fam
+                      ? 'bg-cyan-500/15 border-cyan-400 text-cyan-300'
+                      : 'bg-slate-950 border-slate-800 text-slate-400 hover:border-slate-700'
+                      }`}
                   >
                     {label}
                   </button>
@@ -409,19 +419,41 @@ export default function App() {
                   {familyModels.map((m) => (
                     <option key={m.id} value={m.id}>
                       {m.name}
-                      {isUnavailable(m.id) ? ' (not available)' : ''}
+                      {isUnavailable(m.id) ? ' — not available' : ''}
                     </option>
                   ))}
                 </select>
                 <p className="text-xs text-slate-400 mt-2 leading-relaxed">
                   {currentModel.description}
                 </p>
-                {isUnavailable(currentModel.id) && (
-                  <p className="mt-2 text-xs text-amber-300 bg-amber-500/10 border border-amber-500/40 rounded-lg px-3 py-2 flex items-center gap-2">
-                    <AlertCircle className="w-4 h-4 shrink-0" />
-                    {currentModel.name} is not currently available on the server.
-                  </p>
-                )}
+
+                {isUnavailable(currentModel.id) ? (
+                  <div className="mt-3 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-200 flex items-start gap-2">
+                    <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                    <div className="space-y-1 min-w-0">
+                      <div className="font-semibold">
+                        {modelStatus[currentModel.id]?.status === 'missing'
+                          ? 'This model does not exist yet'
+                          : 'This model failed to load'}
+                      </div>
+                      <div className="text-rose-300/80 break-all">
+                        {modelStatus[currentModel.id]?.status === 'missing'
+                          ? `Weights not found: ${modelStatus[currentModel.id]?.weights_path}`
+                          : modelStatus[currentModel.id]?.error}
+                      </div>
+                      <button onClick={refreshStatus} className="underline text-rose-100">
+                        Check again
+                      </button>
+                    </div>
+                  </div>
+                ) : modelStatus[currentModel.id] ? (
+                  <div className="mt-3 text-xs flex items-center gap-1.5 text-emerald-400">
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    {modelStatus[currentModel.id].status === 'ready'
+                      ? 'Model loaded'
+                      : 'Weights found - loads on first run'}
+                  </div>
+                ) : null}
               </div>
             </div>
 
@@ -460,6 +492,25 @@ export default function App() {
                       </button>
                     ))}
                   </div>
+                  <div className="flex items-center gap-2">
+                    <label className="text-xs text-slate-400">Seed</label>
+                    <input
+                      type="number"
+                      value={seed}
+                      onChange={(e) => setSeed(Math.max(0, Math.floor(Number(e.target.value) || 0)))}
+                      className="w-28 bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-sm font-mono"
+                    />
+                    <button
+                      onClick={() => setSeed(Math.floor(Math.random() * 1_000_000))}
+                      className="px-2.5 py-1.5 bg-slate-800 hover:bg-slate-700 rounded-lg text-xs flex items-center gap-1.5 text-slate-200 transition"
+                    >
+                      <Shuffle className="w-3.5 h-3.5 text-cyan-400" /> Random
+                    </button>
+                  </div>
+                  <p className="text-[11px] text-slate-500">
+                    The fine-tuning trigger word <span className="font-mono">ai442_glass</span> is added
+                    automatically. Same prompt + same seed = same image.
+                  </p>
                 </div>
               )}
 
@@ -506,11 +557,10 @@ export default function App() {
                         <button
                           key={cls}
                           onClick={() => setSelectedClass(cls)}
-                          className={`py-2 rounded-lg text-xs font-medium capitalize border transition ${
-                            selectedClass === cls
-                              ? 'bg-cyan-500 text-slate-950 border-cyan-400 font-bold'
-                              : 'bg-slate-950 border-slate-800 text-slate-300'
-                          }`}
+                          className={`py-2 rounded-lg text-xs font-medium capitalize border transition ${selectedClass === cls
+                            ? 'bg-cyan-500 text-slate-950 border-cyan-400 font-bold'
+                            : 'bg-slate-950 border-slate-800 text-slate-300'
+                            }`}
                         >
                           {cls}
                         </button>
@@ -617,70 +667,86 @@ export default function App() {
               {/* Input Type E & F: Image Upload + Optional CycleGAN Direction Toggle */}
               {(currentModel.inputMode === 'image_to_image' ||
                 currentModel.inputMode === 'cycle_image') && (
-                <div className="space-y-3">
-                  <label className="flex flex-col items-center justify-center border-2 border-dashed border-slate-700 hover:border-cyan-400 rounded-xl p-4 cursor-pointer bg-slate-950/60 transition">
-                    <Upload className="w-5 h-5 text-cyan-400 mb-1" />
-                    <span className="text-xs text-slate-300">
-                      {uploadedImage ? 'Change Input Image' : 'Upload Transparent Object Image'}
-                    </span>
-                    <input
-                      type="file"
-                      accept="image/*"
-                      onChange={handleImageUpload}
-                      className="hidden"
-                    />
-                  </label>
+                  <div className="space-y-3">
+                    <label className="flex flex-col items-center justify-center border-2 border-dashed border-slate-700 hover:border-cyan-400 rounded-xl p-4 cursor-pointer bg-slate-950/60 transition">
+                      <Upload className="w-5 h-5 text-cyan-400 mb-1" />
+                      <span className="text-xs text-slate-300">
+                        {uploadedImage ? 'Change Input Image' : 'Upload Transparent Object Image'}
+                      </span>
+                      <input
+                        type="file"
+                        accept="image/*"
+                        onChange={handleImageUpload}
+                        className="hidden"
+                      />
+                    </label>
 
-                  {currentModel.inputMode === 'cycle_image' && (
-                    <div className="bg-slate-950 p-3 rounded-lg border border-slate-800 space-y-2">
-                      <span className="text-xs text-slate-400 block">Translation Direction</span>
-                      <div className="flex items-center gap-2">
-                        <select
-                          value={cycleFrom}
-                          onChange={(e) => setCycleFrom(e.target.value)}
-                          className="flex-1 bg-slate-900 border border-slate-700 rounded px-2 py-1.5 text-xs capitalize"
-                        >
-                          {CGAN_CLASSES.map((c) => (
-                            <option key={c} value={c}>
-                              {c}
-                            </option>
-                          ))}
-                        </select>
-                        <button
-                          onClick={() => {
-                            setCycleFrom(cycleTo);
-                            setCycleTo(cycleFrom);
-                          }}
-                          title="Swap Direction"
-                          className="p-1.5 bg-slate-800 hover:bg-cyan-500 hover:text-slate-950 rounded transition"
-                        >
-                          <ArrowLeftRight className="w-4 h-4" />
-                        </button>
-                        <select
-                          value={cycleTo}
-                          onChange={(e) => setCycleTo(e.target.value)}
-                          className="flex-1 bg-slate-900 border border-slate-700 rounded px-2 py-1.5 text-xs capitalize"
-                        >
-                          {CGAN_CLASSES.map((c) => (
-                            <option key={c} value={c}>
-                              {c}
-                            </option>
-                          ))}
-                        </select>
+                    {currentModel.inputMode === 'cycle_image' && (
+                      <div className="bg-slate-950 p-3 rounded-lg border border-slate-800 space-y-2">
+                        <span className="text-xs text-slate-400 block">Translation Direction</span>
+                        <div className="flex items-center gap-2">
+                          <select
+                            value={cycleFrom}
+                            onChange={(e) => setCycleFrom(e.target.value)}
+                            className="flex-1 bg-slate-900 border border-slate-700 rounded px-2 py-1.5 text-xs capitalize"
+                          >
+                            {CGAN_CLASSES.map((c) => (
+                              <option key={c} value={c}>
+                                {c}
+                              </option>
+                            ))}
+                          </select>
+                          <button
+                            onClick={() => {
+                              setCycleFrom(cycleTo);
+                              setCycleTo(cycleFrom);
+                            }}
+                            title="Swap Direction"
+                            className="p-1.5 bg-slate-800 hover:bg-cyan-500 hover:text-slate-950 rounded transition"
+                          >
+                            <ArrowLeftRight className="w-4 h-4" />
+                          </button>
+                          <select
+                            value={cycleTo}
+                            onChange={(e) => setCycleTo(e.target.value)}
+                            className="flex-1 bg-slate-900 border border-slate-700 rounded px-2 py-1.5 text-xs capitalize"
+                          >
+                            {CGAN_CLASSES.map((c) => (
+                              <option key={c} value={c}>
+                                {c}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
                       </div>
-                    </div>
-                  )}
-                </div>
-              )}
+                    )}
+                  </div>
+                )}
 
               {/* Run Button */}
               <button
                 onClick={handleRunModel}
-                disabled={loading}
+                disabled={
+                  loading ||
+                  isUnavailable(currentModel.id) ||
+                  ((currentModel.inputMode === 'image_to_image' ||
+                    currentModel.inputMode === 'cycle_image') &&
+                    !uploadedImage)
+                }
                 className="w-full py-3 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-sm flex items-center justify-center gap-2 transition cursor-pointer disabled:opacity-50"
               >
                 <Play className="w-4 h-4 fill-current" />
-                {loading ? 'Running...' : `Run ${currentModel.name}`}
+                {loading
+                  ? currentModel.family === 'diffusion'
+                    ? 'Generating (may take a few seconds)...'
+                    : 'Running...'
+                  : isUnavailable(currentModel.id)
+                    ? 'Model does not exist'
+                    : (currentModel.inputMode === 'image_to_image' ||
+                      currentModel.inputMode === 'cycle_image') &&
+                      !uploadedImage
+                      ? 'Upload an image to run'
+                      : `Run ${currentModel.name}`}
               </button>
             </div>
           </section>
@@ -711,11 +777,10 @@ export default function App() {
                 <div className="h-80 rounded-xl border border-dashed border-slate-800 bg-slate-950/40" />
               ) : (
                 <div
-                  className={`grid gap-4 ${
-                    currentModel.outputMode === 'single'
-                      ? 'grid-cols-1 max-w-md mx-auto'
-                      : 'grid-cols-2'
-                  }`}
+                  className={`grid gap-4 ${currentModel.outputMode === 'single'
+                    ? 'grid-cols-1 max-w-md mx-auto'
+                    : 'grid-cols-2'
+                    }`}
                 >
                   {/* Before Image (for Autoencoders & CycleGAN) */}
                   {currentModel.outputMode === 'before_after' && uploadedImage && (
@@ -733,11 +798,7 @@ export default function App() {
                   {outputImages.map((imgSrc, idx) => (
                     <div key={idx} className="space-y-1.5">
                       <span className="text-xs text-slate-400 block">
-                        {currentModel.outputMode === 'dual_cogan'
-                          ? `Coupled Domain ${idx + 1}`
-                          : currentModel.outputMode === 'before_after'
-                          ? 'Model Output'
-                          : 'Generated Image'}
+                        {currentModel.outputMode === 'before_after' ? 'Model Output' : 'Generated Image'}
                       </span>
                       <div className="relative rounded-xl overflow-hidden border border-slate-700 aspect-square bg-slate-950">
                         <img
@@ -781,11 +842,10 @@ export default function App() {
                       key={methodId}
                       onClick={() => handleRunXai(methodId)}
                       disabled={outputImages.length === 0 || xaiLoading}
-                      className={`px-3 py-2 rounded-lg text-xs font-medium border transition flex flex-col items-start disabled:opacity-40 ${
-                        isActive
-                          ? 'bg-amber-500/15 border-amber-400 text-amber-300'
-                          : 'bg-slate-950 border-slate-800 text-slate-300 hover:border-slate-700'
-                      }`}
+                      className={`px-3 py-2 rounded-lg text-xs font-medium border transition flex flex-col items-start disabled:opacity-40 ${isActive
+                        ? 'bg-amber-500/15 border-amber-400 text-amber-300'
+                        : 'bg-slate-950 border-slate-800 text-slate-300 hover:border-slate-700'
+                        }`}
                     >
                       <span>{info.name}</span>
                       <span className="text-[10px] text-slate-400">{info.badge}</span>
@@ -811,11 +871,10 @@ export default function App() {
                             setSelectedToken(word);
                             handleRunXai('cross_attention', word);
                           }}
-                          className={`px-2.5 py-1 rounded border font-mono ${
-                            selectedToken === word
-                              ? 'bg-amber-400 text-slate-950 border-amber-300 font-bold'
-                              : 'bg-slate-900 border-slate-700 text-slate-200'
-                          }`}
+                          className={`px-2.5 py-1 rounded border font-mono ${selectedToken === word
+                            ? 'bg-amber-400 text-slate-950 border-amber-300 font-bold'
+                            : 'bg-slate-900 border-slate-700 text-slate-200'
+                            }`}
                         >
                           {word}
                         </button>
@@ -827,7 +886,7 @@ export default function App() {
                 {activeXai === 'channel_ablation' && (
                   <div className="flex items-center justify-between">
                     <span className="text-slate-400">
-                      Top Transparency Channel (#142 — Specular Refraction)
+                      Top feature channels (muted at a middle layer)
                     </span>
                     <button
                       onClick={() => {
@@ -835,11 +894,10 @@ export default function App() {
                         setMutedChannel(nextMuted);
                         handleRunXai('channel_ablation', undefined, nextMuted);
                       }}
-                      className={`px-3 py-1 rounded font-semibold ${
-                        mutedChannel
-                          ? 'bg-rose-500 text-white'
-                          : 'bg-slate-800 text-slate-200 hover:bg-slate-700'
-                      }`}
+                      className={`px-3 py-1 rounded font-semibold ${mutedChannel
+                        ? 'bg-rose-500 text-white'
+                        : 'bg-slate-800 text-slate-200 hover:bg-slate-700'
+                        }`}
                     >
                       {mutedChannel ? 'Channel Muted (Click to Restore)' : 'Mute Top Channel'}
                     </button>
@@ -1009,20 +1067,19 @@ export default function App() {
                       {options.map((opt) => (
                         <option key={opt.id} value={opt.id}>
                           {opt.name}
-                          {isUnavailable(opt.id) ? ' (not available)' : ''}
+                          {isUnavailable(opt.id) ? ' — not available' : ''}
                         </option>
                       ))}
                     </select>
+                    {isUnavailable(chosenId) && (
+                      <p className="text-[11px] text-rose-300">
+                        Model does not exist yet (weights missing)
+                      </p>
+                    )}
                   </div>
 
                   {/* Output Image Frame */}
                   <div className="aspect-square rounded-lg bg-slate-950/60 border border-slate-800 overflow-hidden">
-                    {compareErrors[family] && (
-                      <div className="h-full p-3 flex flex-col items-center justify-center gap-2 text-center text-xs text-amber-300">
-                        <AlertCircle className="w-5 h-5 shrink-0" />
-                        {compareErrors[family]}
-                      </div>
-                    )}
                     {imgs.length === 1 && (
                       <img
                         src={imgs[0]}
