@@ -61,3 +61,4 @@ class ConvVAE(nn.Module):
         mu, logvar = self.encode(images)
         latent = self.reparameterize(mu, logvar) if self.training else mu
         return self.decode(latent), mu, logvar
+

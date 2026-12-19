@@ -98,3 +98,4 @@ class SparseAutoencoder(nn.Module):
         if load_optimizer and isinstance(ckpt, dict) and "optimizer_state_dict" in ckpt:
             self.optimizer.load_state_dict(ckpt["optimizer_state_dict"])
         return ckpt
+
