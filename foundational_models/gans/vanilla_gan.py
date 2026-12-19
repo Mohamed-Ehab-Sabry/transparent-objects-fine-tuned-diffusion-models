@@ -119,6 +119,7 @@ class Discriminator(nn.Module):
 
 class VanillaGAN:
     def __init__(self, latent_dim=100, channels=3, base_channels=32, lr=2e-4, device=None, norm_mean=(0.5, 0.5, 0.5), norm_std=(0.5, 0.5, 0.5)):
+       
         self.latent_dim = latent_dim
         self.device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
         self.norm_mean = norm_mean
@@ -218,8 +219,7 @@ class VanillaGAN:
             "optimizer_d": self.opt_d.state_dict(),
         }, path)
 
-    def load_checkpoint(self, path):
-        checkpoint = torch.load(path, map_location=self.device, weights_only=True)
+    def load_checkpoint(self, checkpoint):
         self.generator.load_state_dict(checkpoint["generator"])
         self.discriminator.load_state_dict(checkpoint["discriminator"])
         self.opt_g.load_state_dict(checkpoint["optimizer_g"])
