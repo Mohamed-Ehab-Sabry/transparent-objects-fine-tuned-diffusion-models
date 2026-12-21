@@ -5,7 +5,7 @@ from .gans.latent_walk_gan import LatentWalkGAN
 from .gans.cogan import CoupledGenerator
 from .autoregressive.direct_method import DirectModel
 from .autoregressive.fvsbn import FVSBN
-from .autoencoders.Autoencoder import Autoencoder
+from .autoencoders.vanilla_ae import Autoencoder
 from .autoencoders.contractive_ae import ContractiveAutoencoder
 from .autoencoders.denoising_ae import DenoisingAutoencoder 
 from .autoencoders.sparse_ae import SparseAutoencoder 
