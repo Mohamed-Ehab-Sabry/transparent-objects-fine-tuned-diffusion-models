@@ -148,6 +148,111 @@ class CrossAttention2d(nn.Module):
         return x + self.gamma * out
 
 
+# Cross Attention 1D XAI (for MLP / flattened / sequence models)
+class CrossAttention1d(nn.Module):
+    def __init__(self, in_dim, context_dim):
+        super().__init__()
+
+        self.in_dim = in_dim
+        self.context_dim = context_dim
+
+        inter_dim = max(in_dim // 8, 1)
+
+        self.query = nn.Linear(in_dim, inter_dim)
+        self.key = nn.Linear(context_dim, inter_dim)
+        self.value = nn.Linear(context_dim, in_dim)
+
+        self.output_proj = nn.Linear(in_dim, in_dim)
+
+        self.scale = inter_dim ** -0.5
+        self.gamma = nn.Parameter(torch.zeros(1))
+        self.last_attn = None
+
+    def forward(self, x, context, context_mask=None, attn_mask=None):
+        squeezed = x.ndim == 2
+        if squeezed:
+            x = x.unsqueeze(1)
+
+        if x.ndim != 3:
+            raise ValueError("x must have shape (B,N,C) or (B,C)")
+
+        if context.ndim != 3:
+            raise ValueError("context must have shape (B,T,D)")
+
+        B, N, C = x.shape
+        B_context, T, D = context.shape
+
+        if B != B_context:
+            raise ValueError("Batch sizes must match")
+
+        if C != self.in_dim:
+            raise ValueError("Unexpected query feature dimension")
+
+        if D != self.context_dim:
+            raise ValueError("Unexpected context dimension")
+
+        if T == 0:
+            raise ValueError("Context cannot be empty")
+
+        q = self.query(x)
+        k = self.key(context)
+        v = self.value(context)
+
+        scores = torch.bmm(q, k.transpose(1, 2)) * self.scale
+
+        # keep[b, n, t] == True means query n may attend to context token t
+        keep = None
+
+        if context_mask is not None:
+            if context_mask.shape != (B, T):
+                raise ValueError("context_mask must have shape (B,T)")
+
+            context_mask = context_mask.to(
+                device=scores.device,
+                dtype=torch.bool
+            )
+
+            keep = context_mask[:, None, :].expand(B, N, T)
+
+        if attn_mask is not None:
+            attn_mask = attn_mask.to(
+                device=scores.device,
+                dtype=torch.bool
+            )
+
+            if attn_mask.ndim == 2:
+                if attn_mask.shape != (N, T):
+                    raise ValueError("attn_mask must have shape (N,T) or (B,N,T)")
+                attn_mask = attn_mask.unsqueeze(0)
+            elif attn_mask.ndim == 3:
+                if attn_mask.shape != (B, N, T):
+                    raise ValueError("attn_mask must have shape (N,T) or (B,N,T)")
+            else:
+                raise ValueError("attn_mask must have shape (N,T) or (B,N,T)")
+
+            keep = attn_mask if keep is None else keep & attn_mask
+
+        if keep is not None:
+            if not keep.any(dim=-1).all():
+                raise ValueError(
+                    "Each query position needs at least one valid context token"
+                )
+
+            scores = scores.masked_fill(
+                ~keep,
+                torch.finfo(scores.dtype).min
+            )
+
+        attn = F.softmax(scores, dim=-1)
+        self.last_attn = attn.detach()
+
+        out = torch.bmm(attn, v)
+        out = self.output_proj(out)
+        out = x + self.gamma * out
+
+        return out.squeeze(1) if squeezed else out
+
+
 def visualize_cross_attention(
     attention_module,
     token_labels,
@@ -208,9 +313,7 @@ def visualize_cross_attention(
     plt.show()
 
     return maps
-
-
-
+    
 # =========================================================
 # t-SNE XAI Visualization
 # =========================================================
