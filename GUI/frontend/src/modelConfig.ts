@@ -87,7 +87,7 @@ export const MODELS: ModelSpec[] = [
     inputMode: 'class_seed',
     outputMode: 'single',
     description: 'Generates a transparent object conditioned on a selected object class.',
-    supportedXai: ['input_perturbation', 'grad_cam', 'latent_traversal', 'channel_ablation', 'self_attention'],
+    supportedXai: ['self_attention'],
   },
   {
     id: 'bigan',
@@ -96,7 +96,7 @@ export const MODELS: ModelSpec[] = [
     inputMode: 'seed_only',
     outputMode: 'single',
     description: 'Generates transparent objects from noise while learning an inverse encoder mapping.',
-    supportedXai: [],
+    supportedXai: ['self_attention'],
   },
   // {
   //   id: 'cyclegan',
