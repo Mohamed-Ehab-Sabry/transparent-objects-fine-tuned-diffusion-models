@@ -4,22 +4,21 @@ export type ModelFamily = 'diffusion' | 'gans' | 'autoencoders' | 'autoregressiv
 
 export type InputMode =
   | 'text_prompt'      // Fine-tuned Diffusion
-  | 'seed_only'        // Direct, FVSBN, NADE, VAE, Vanilla GAN, BiGAN
+  | 'seed_only'        // Direct, FVSBN, NADE, VAE, Vanilla GAN, BiGAN, CoGAN
   | 'class_seed'       // Conditional GAN (cup, bottle, bowl, prism, other)
   | 'two_seeds'        // Latent Space Walk GAN (Seed 1, Seed 2 + Alpha)
-  | 'image_to_image';   // Vanilla, Denoising, Sparse, Stacked, Contractive AE
-// | 'cycle_image';     // CycleGAN (Image + Class A <-> Class B toggle)
+  | 'image_to_image';  // Vanilla, Denoising, Sparse, Stacked, Contractive AE
+  // | 'cycle_image';  // CycleGAN (Image + Class A <-> Class B toggle)
 
 export type OutputMode = 'single' | 'before_after' | 'dual_cogan';
 
 export type XaiMethodId =
-  | 'input_perturbation' // General (Works on ALL models)
-  | 'cross_attention'    // Diffusion & Autoregressive
-  | 'grad_cam'           // GANs & Autoencoders
-  | 'latent_traversal'   // GANs & VAE
-  | 'channel_ablation'  // Diffusion & GANs
-  | 'daam'
-  | 'self_attention';
+  | 'daam'                  // Diffusion
+  | 'cross_attention'       // FVSBN & Vanilla Autoencoder
+  | 'self_attention'        // Vanilla GAN, cGAN, BiGAN, Latent Walk GAN & Stacked AE
+  | 'integrated_gradients'  // NADE
+  | 'grad_cam'              // VAE
+  | 'latent_dimension_walk'; // VAE
 
 export interface ModelSpec {
   id: string;
@@ -51,11 +50,28 @@ export const XAI_METHODS: Record<
   },
   self_attention: {
     name: 'Self-Attention Maps',
-    badge: 'Vanilla GAN, Latent Walk GAN & Stacked AE',
+    badge: 'Vanilla GAN, cGAN, BiGAN, Latent Walk GAN & Stacked AE',
     description:
       'Shows how spatial regions attend to each other to maintain global shape, reflections, and background consistency.',
   },
-
+  integrated_gradients: {
+    name: 'Integrated Gradients',
+    badge: 'NADE',
+    description:
+      'Integrates gradients along a straight path from a baseline to the sample to attribute which pixels drive the model output.',
+  },
+  grad_cam: {
+    name: 'Grad-CAM',
+    badge: 'VAE',
+    description:
+      'Highlights spatial regions—such as edges, specular reflections, and transparency cues—that most activate internal layers.',
+  },
+  latent_dimension_walk: {
+    name: 'Latent Dimension Walk',
+    badge: 'VAE',
+    description:
+      'Sweeps individual latent dimensions to reveal which visual attributes each dimension controls.',
+  },
 };
 
 export const MODELS: ModelSpec[] = [
@@ -70,7 +86,7 @@ export const MODELS: ModelSpec[] = [
     supportedXai: ['daam'],
   },
 
-  // 2. GANs (CoGAN removed)
+  // 2. GANs (CycleGAN commented out)
   {
     id: 'vanilla_gan',
     name: 'Vanilla GAN',
@@ -87,7 +103,7 @@ export const MODELS: ModelSpec[] = [
     inputMode: 'class_seed',
     outputMode: 'single',
     description: 'Generates a transparent object conditioned on a selected object class.',
-    supportedXai: ['input_perturbation', 'grad_cam', 'latent_traversal', 'channel_ablation', 'self_attention'],
+    supportedXai: ['self_attention'],
   },
   {
     id: 'bigan',
@@ -96,7 +112,7 @@ export const MODELS: ModelSpec[] = [
     inputMode: 'seed_only',
     outputMode: 'single',
     description: 'Generates transparent objects from noise while learning an inverse encoder mapping.',
-    supportedXai: [],
+    supportedXai: ['self_attention'],
   },
   // {
   //   id: 'cyclegan',
@@ -107,25 +123,15 @@ export const MODELS: ModelSpec[] = [
   //   description: 'Translates an input image from one object/material class to another.',
   //   supportedXai: [],
   // },
-  {
-    id: 'cogan',
-    name: 'CoGAN (Coupled GAN)',
-    family: 'gans',
-    inputMode: 'seed_only',
-    outputMode: 'single',
-    description: 'Generates transparent objects from noise while learning an inverse encoder mapping.',
-    supportedXai: ['input_perturbation', 'grad_cam', 'latent_traversal', 'self_attention'],
-  },
   // {
-  //   id: 'cyclegan',
-  //   name: 'CycleGAN',
+  //   id: 'cogan',
+  //   name: 'CoGAN (Coupled GAN)',
   //   family: 'gans',
-  //   inputMode: 'cycle_image',
-  //   outputMode: 'before_after',
-  //   description: 'Translates an input image from one object/material class to another.',
-  //   supportedXai: ['input_perturbation', 'grad_cam', 'channel_ablation'],
+  //   inputMode: 'seed_only',
+  //   outputMode: 'dual_cogan',
+  //   description: 'Generates two coupled domain images simultaneously from one shared noise vector z.',
+  //   supportedXai: [],
   // },
-
   {
     id: 'latent_walk_gan',
     name: 'Latent Space Walk GAN',
@@ -189,7 +195,7 @@ export const MODELS: ModelSpec[] = [
     inputMode: 'seed_only',
     outputMode: 'single',
     description: 'Samples random noise from a Gaussian latent prior to generate a new transparent image.',
-    supportedXai: [],
+    supportedXai: ['grad_cam', 'latent_dimension_walk'],
   },
 
   // 4. Autoregressive Models (Mode A: Random Seed Generation)
@@ -218,6 +224,6 @@ export const MODELS: ModelSpec[] = [
     inputMode: 'seed_only',
     outputMode: 'single',
     description: 'Neural Autoregressive Distribution Estimator sampling images from a random seed.',
-    supportedXai: [],
+    supportedXai: ['integrated_gradients'],
   },
 ];
