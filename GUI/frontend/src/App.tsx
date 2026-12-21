@@ -40,14 +40,12 @@ interface ExplainResponse {
   scores?: Record<string, number>;
 }
 
-// Box-Muller transform to sample from Standard Normal N(0, 1) clamped to [-3, 3]
-function sampleStandardNormal(): number {
-  let u = 0;
-  let v = 0;
-  while (u === 0) u = Math.random();
-  while (v === 0) v = Math.random();
-  const z = Math.sqrt(-2.0 * Math.log(u)) * Math.cos(2.0 * Math.PI * v);
-  return Number(Math.max(-3, Math.min(3, z)).toFixed(2));
+function randomSeed(): number {
+  return Math.floor(Math.random() * 1_000_000);
+}
+
+function parseSeed(raw: string): number {
+  return Math.max(0, Math.floor(Number(raw) || 0));
 }
 
 export default function App() {
@@ -81,12 +79,10 @@ export default function App() {
     [selectedModelId, familyModels]
   );
 
-  // Dynamic Input States (Standard Normal Latent z in [-3, 3])
+  // Dynamic Input States
   const [prompt, setPrompt] = useState('a clear glass bottle sitting on a wooden table by a window');
   const [seed, setSeed] = useState<number>(FIXED_SEED);
   const [seed2, setSeed2] = useState<number>(FIXED_SEED_2);
-  const [latentZ, setLatentZ] = useState<number>(0.45);
-  const [latentZ2, setLatentZ2] = useState<number>(-1.25);
   const [alpha, setAlpha] = useState<number>(0.5);
   const [selectedClass, setSelectedClass] = useState<string>('cup');
   const [uploadedImage, setUploadedImage] = useState<string | null>(null);
@@ -174,7 +170,7 @@ export default function App() {
   // Clear stale XAI overlay whenever generation inputs change
   useEffect(() => {
     setXaiResult(null);
-  }, [prompt, seed, seed2, latentZ, latentZ2, alpha, selectedClass, uploadedImage]);
+  }, [prompt, seed, seed2, alpha, selectedClass, uploadedImage]);
 
   const handleFamilyChange = (fam: ModelFamily) => {
     setSelectedFamily(fam);
@@ -214,8 +210,6 @@ export default function App() {
     const payload = {
       model_id: currentModel.id,
       prompt,
-      latent_z: latentZ,
-      latent_z2: latentZ2,
       seed,
       seed_2: seed2,
       alpha,
@@ -267,8 +261,6 @@ export default function App() {
           model_id: currentModel.id,
           xai_method: methodId,
           prompt,
-          latent_z: latentZ,
-          latent_z2: latentZ2,
           seed,
           seed_2: seed2,
           alpha,
@@ -308,8 +300,6 @@ export default function App() {
         body: JSON.stringify({
           selected_models: compareSelection,
           prompt,
-          latent_z: latentZ,
-          latent_z2: latentZ2,
           seed,
           seed_2: seed2,
           alpha,
@@ -505,7 +495,7 @@ export default function App() {
                 </span>
               </div>
 
-              {/* Input Type A: Text Prompt (Diffusion) */}
+              {/* Input Type A: Text Prompt + Seed (Diffusion) */}
               {currentModel.inputMode === 'text_prompt' && (
                 <div className="space-y-3">
                   <label className="block text-xs text-slate-400">Text Prompt</label>
@@ -536,11 +526,11 @@ export default function App() {
                     <input
                       type="number"
                       value={seed}
-                      onChange={(e) => setSeed(Math.max(0, Math.floor(Number(e.target.value) || 0)))}
+                      onChange={(e) => setSeed(parseSeed(e.target.value))}
                       className="w-28 bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-sm font-mono"
                     />
                     <button
-                      onClick={() => setSeed(Math.floor(Math.random() * 1_000_000))}
+                      onClick={() => setSeed(randomSeed())}
                       className="px-2.5 py-1.5 bg-slate-800 hover:bg-slate-700 rounded-lg text-xs flex items-center gap-1.5 text-slate-200 transition"
                     >
                       <Shuffle className="w-3.5 h-3.5 text-cyan-400" /> Random
@@ -553,40 +543,33 @@ export default function App() {
                 </div>
               )}
 
-              {/* Input Type B: Normal Noise z in [-3, 3] Only */}
+              {/* Input Type B: Seed Only */}
               {currentModel.inputMode === 'seed_only' && (
                 <div className="space-y-3">
                   <div>
-                    <div className="flex justify-between text-xs text-slate-400 mb-1">
-                      <span>Latent Noise z ~ N(0, 1)</span>
-                      <span className="font-mono text-cyan-400">{latentZ.toFixed(2)}</span>
-                    </div>
-                    <input
-                      type="range"
-                      min={-3}
-                      max={3}
-                      step={0.05}
-                      value={latentZ}
-                      onChange={(e) => setLatentZ(Number(e.target.value))}
-                      className="w-full accent-cyan-400"
-                    />
-                    <div className="flex justify-between text-[10px] text-slate-500 font-mono">
-                      <span>-3.0 (-3σ)</span>
-                      <span>0.0 (μ)</span>
-                      <span>+3.0 (+3σ)</span>
+                    <label className="block text-xs text-slate-400 mb-1.5">Seed</label>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="number"
+                        value={seed}
+                        onChange={(e) => setSeed(parseSeed(e.target.value))}
+                        className="flex-1 bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-sm font-mono focus:outline-none focus:border-cyan-400"
+                      />
+                      <button
+                        onClick={() => setSeed(randomSeed())}
+                        className="px-3 py-2 bg-slate-800 hover:bg-slate-700 rounded-lg text-xs flex items-center gap-1.5 text-slate-200 transition"
+                      >
+                        <Shuffle className="w-3.5 h-3.5 text-cyan-400" /> Random
+                      </button>
                     </div>
                   </div>
-
-                  <button
-                    onClick={() => setLatentZ(sampleStandardNormal())}
-                    className="w-full py-2 bg-slate-800 hover:bg-slate-700 rounded-lg text-xs flex items-center justify-center gap-1.5 text-slate-200 transition"
-                  >
-                    <Shuffle className="w-3.5 h-3.5 text-cyan-400" /> Sample z ~ N(0, 1)
-                  </button>
+                  <p className="text-[11px] text-slate-500">
+                    Same seed produces the same random sample on the backend.
+                  </p>
                 </div>
               )}
 
-              {/* Input Type C: Class + Normal Noise z in [-3, 3] (Conditional GAN) */}
+              {/* Input Type C: Class + Seed (Conditional GAN) */}
               {currentModel.inputMode === 'class_seed' && (
                 <div className="space-y-3">
                   <div>
@@ -609,81 +592,36 @@ export default function App() {
                   </div>
 
                   <div>
-                    <div className="flex justify-between text-xs text-slate-400 mb-1">
-                      <span>Latent Noise z ~ N(0, 1)</span>
-                      <span className="font-mono text-cyan-400">{latentZ.toFixed(2)}</span>
-                    </div>
-                    <input
-                      type="range"
-                      min={-3}
-                      max={3}
-                      step={0.05}
-                      value={latentZ}
-                      onChange={(e) => setLatentZ(Number(e.target.value))}
-                      className="w-full accent-cyan-400"
-                    />
-                    <div className="flex justify-between text-[10px] text-slate-500 font-mono">
-                      <span>-3.0</span>
-                      <span>0.0</span>
-                      <span>+3.0</span>
+                    <label className="block text-xs text-slate-400 mb-1.5">Seed</label>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="number"
+                        value={seed}
+                        onChange={(e) => setSeed(parseSeed(e.target.value))}
+                        className="flex-1 bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-sm font-mono focus:outline-none focus:border-cyan-400"
+                      />
+                      <button
+                        onClick={() => setSeed(randomSeed())}
+                        className="px-3 py-2 bg-slate-800 hover:bg-slate-700 rounded-lg text-xs flex items-center gap-1.5 text-slate-200 transition"
+                      >
+                        <Shuffle className="w-3.5 h-3.5 text-cyan-400" /> Random
+                      </button>
                     </div>
                   </div>
-
-                  <button
-                    onClick={() => setLatentZ(sampleStandardNormal())}
-                    className="w-full py-2 bg-slate-800 hover:bg-slate-700 rounded-lg text-xs flex items-center justify-center gap-1.5 text-slate-200 transition"
-                  >
-                    <Shuffle className="w-3.5 h-3.5 text-cyan-400" /> Sample z ~ N(0, 1)
-                  </button>
                 </div>
               )}
 
-              {/* Input Type D: Two Latent Points + Two Distinct Seeds + Alpha (Latent Walk GAN) */}
+              {/* Input Type D: Two Distinct Seeds + Alpha (Latent Walk GAN) */}
               {currentModel.inputMode === 'two_seeds' && (
                 <div className="space-y-3">
-                  <div className="grid grid-cols-2 gap-3">
-                    <div>
-                      <label className="block text-xs text-slate-400 mb-1">
-                        Start z₁ ∈ [-3, 3]
-                      </label>
-                      <input
-                        type="number"
-                        min={-3}
-                        max={3}
-                        step={0.1}
-                        value={latentZ}
-                        onChange={(e) =>
-                          setLatentZ(Math.max(-3, Math.min(3, Number(e.target.value))))
-                        }
-                        className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-sm font-mono"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-xs text-slate-400 mb-1">
-                        End z₂ ∈ [-3, 3]
-                      </label>
-                      <input
-                        type="number"
-                        min={-3}
-                        max={3}
-                        step={0.1}
-                        value={latentZ2}
-                        onChange={(e) =>
-                          setLatentZ2(Math.max(-3, Math.min(3, Number(e.target.value))))
-                        }
-                        className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-sm font-mono"
-                      />
-                    </div>
-                  </div>
-
                   <div className="grid grid-cols-2 gap-3">
                     <div>
                       <label className="block text-xs text-slate-400 mb-1">Seed 1</label>
                       <input
                         type="number"
                         value={seed}
-                        onChange={(e) => setSeed(Math.max(0, Math.floor(Number(e.target.value) || 0)))}
-                        className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-sm font-mono"
+                        onChange={(e) => setSeed(parseSeed(e.target.value))}
+                        className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-sm font-mono focus:outline-none focus:border-cyan-400"
                       />
                     </div>
                     <div>
@@ -691,22 +629,20 @@ export default function App() {
                       <input
                         type="number"
                         value={seed2}
-                        onChange={(e) => setSeed2(Math.max(0, Math.floor(Number(e.target.value) || 0)))}
-                        className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-sm font-mono"
+                        onChange={(e) => setSeed2(parseSeed(e.target.value))}
+                        className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-sm font-mono focus:outline-none focus:border-cyan-400"
                       />
                     </div>
                   </div>
 
                   <button
                     onClick={() => {
-                      setLatentZ(sampleStandardNormal());
-                      setLatentZ2(sampleStandardNormal());
-                      setSeed(Math.floor(Math.random() * 1_000_000));
-                      setSeed2(Math.floor(Math.random() * 1_000_000));
+                      setSeed(randomSeed());
+                      setSeed2(randomSeed());
                     }}
                     className="w-full py-1.5 bg-slate-800 hover:bg-slate-700 rounded-lg text-xs flex items-center justify-center gap-1.5 text-slate-200 transition"
                   >
-                    <Shuffle className="w-3.5 h-3.5 text-cyan-400" /> Sample z₁, z₂ & Seeds
+                    <Shuffle className="w-3.5 h-3.5 text-cyan-400" /> Random Seeds
                   </button>
 
                   <div>
@@ -924,7 +860,13 @@ export default function App() {
                         </div>
                       )}
 
-                      {xaiResult && (
+                      {xaiLoading && (
+                        <div className="pt-2 border-t border-slate-800 text-amber-300 animate-pulse">
+                          Running {XAI_METHODS[activeXai].name}...
+                        </div>
+                      )}
+
+                      {!xaiLoading && xaiResult && (
                         <div className="pt-2 border-t border-slate-800 space-y-2">
                           <div className="flex items-center gap-1.5 text-emerald-400">
                             <CheckCircle2 className="w-4 h-4" />
@@ -965,7 +907,7 @@ export default function App() {
           <div className="bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-4">
             <div className="grid grid-cols-1 md:grid-cols-12 gap-4 items-end">
               {/* Shared Prompt */}
-              <div className="md:col-span-4">
+              <div className="md:col-span-5">
                 <label className="block text-xs text-slate-400 mb-1">
                   Prompt (for Diffusion)
                 </label>
@@ -979,21 +921,21 @@ export default function App() {
               </div>
 
               {/* Shared Seed */}
-              <div className="md:col-span-2">
+              <div className="md:col-span-3">
                 <label className="block text-xs text-slate-400 mb-1">
-                  Seed (Diff / z₁)
+                  Seed (Shared)
                 </label>
                 <div className="flex gap-1.5">
                   <input
                     type="number"
                     value={seed}
-                    onChange={(e) => setSeed(Math.max(0, Math.floor(Number(e.target.value) || 0)))}
+                    onChange={(e) => setSeed(parseSeed(e.target.value))}
                     className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-2 text-sm font-mono"
                   />
                   <button
-                    onClick={() => setSeed(Math.floor(Math.random() * 1_000_000))}
+                    onClick={() => setSeed(randomSeed())}
                     title="Random Seed"
-                    className="p-2 bg-slate-800 hover:bg-slate-700 rounded-lg text-xs"
+                    className="px-2.5 py-2 bg-slate-800 hover:bg-slate-700 rounded-lg text-xs"
                   >
                     <Shuffle className="w-3.5 h-3.5" />
                   </button>
@@ -1018,32 +960,6 @@ export default function App() {
                 </select>
               </div>
 
-              {/* Shared Latent z in [-3, 3] */}
-              <div className="md:col-span-2">
-                <div className="flex justify-between text-xs text-slate-400 mb-1">
-                  <span>Latent z ∈ [-3, 3]</span>
-                  <span className="font-mono text-cyan-400">{latentZ.toFixed(2)}</span>
-                </div>
-                <div className="flex items-center gap-1.5">
-                  <input
-                    type="range"
-                    min={-3}
-                    max={3}
-                    step={0.05}
-                    value={latentZ}
-                    onChange={(e) => setLatentZ(Number(e.target.value))}
-                    className="flex-1 accent-cyan-400"
-                  />
-                  <button
-                    onClick={() => setLatentZ(sampleStandardNormal())}
-                    title="Sample z ~ N(0, 1)"
-                    className="p-2 bg-slate-800 hover:bg-slate-700 rounded-lg text-xs"
-                  >
-                    <Shuffle className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              </div>
-
               {/* Run Comparison Button */}
               <div className="md:col-span-2">
                 <button
@@ -1063,40 +979,18 @@ export default function App() {
             {/* Secondary Controls for Latent Space Walk GAN */}
             {compareNeedsWalk && (
               <div className="pt-3 border-t border-slate-800 grid grid-cols-1 md:grid-cols-12 gap-4 items-end">
-                <div className="md:col-span-3">
-                  <label className="block text-xs text-slate-400 mb-1">
-                    Walk End z₂ ∈ [-3, 3]
-                  </label>
-                  <input
-                    type="number"
-                    min={-3}
-                    max={3}
-                    step={0.1}
-                    value={latentZ2}
-                    onChange={(e) =>
-                      setLatentZ2(Math.max(-3, Math.min(3, Number(e.target.value))))
-                    }
-                    className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-1.5 text-sm font-mono"
-                  />
-                </div>
-
-                <div className="md:col-span-3">
+                <div className="md:col-span-4">
                   <label className="block text-xs text-slate-400 mb-1">Walk Seed 2</label>
                   <div className="flex gap-1.5">
                     <input
                       type="number"
                       value={seed2}
-                      onChange={(e) =>
-                        setSeed2(Math.max(0, Math.floor(Number(e.target.value) || 0)))
-                      }
+                      onChange={(e) => setSeed2(parseSeed(e.target.value))}
                       className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-1.5 text-sm font-mono"
                     />
                     <button
-                      onClick={() => {
-                        setLatentZ2(sampleStandardNormal());
-                        setSeed2(Math.floor(Math.random() * 1_000_000));
-                      }}
-                      title="Sample z₂ & Seed 2"
+                      onClick={() => setSeed2(randomSeed())}
+                      title="Random Seed 2"
                       className="px-2.5 py-1.5 bg-slate-800 hover:bg-slate-700 rounded-lg text-xs"
                     >
                       <Shuffle className="w-3.5 h-3.5" />
@@ -1104,7 +998,7 @@ export default function App() {
                   </div>
                 </div>
 
-                <div className="md:col-span-6">
+                <div className="md:col-span-8">
                   <div className="flex justify-between text-xs text-slate-400 mb-1">
                     <span>Walk Interpolation α</span>
                     <span className="font-mono text-cyan-400">{alpha.toFixed(2)}</span>
