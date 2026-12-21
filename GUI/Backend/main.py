@@ -299,24 +299,10 @@ def _sample_ar(m, z, y):
             shape = shapes.get(out[0].numel(), AR_SHAPE)
             return _as_images(out, shape)
     raise HTTPException(501, "The autoregressive class needs sample(n) or generate(n).")
-    
+
 def _cls_idx(name: str | None, default: int) -> int:
     n = (name or "").lower()
     return CLASS_NAMES.index(n) if n in CLASS_NAMES else default
-
-
-def _cyclegan_generator(m, cycle_from=None, cycle_to=None):
-    """(callable x -> translated x, nn.Module holding its layers). A->B when from-index <= to-index."""
-    a2b = _cls_idx(cycle_from, 0) <= _cls_idx(cycle_to, 1)
-    if hasattr(m, "translate"):
-        return (lambda x: m.translate(x, "AB" if a2b else "BA")), (m if isinstance(m, nn.Module) else None)
-    names = ("G_AB", "G_A2B", "gen_AB", "netG_A2B", "G_A") if a2b else \
-            ("G_BA", "G_B2A", "gen_BA", "netG_B2A", "G_B")
-    gen = next((getattr(m, n) for n in names if hasattr(m, n)), None)
-    if gen is None:
-        raise HTTPException(501, "The CycleGAN class must expose translate(x, 'AB'|'BA') "
-                                 "or generators G_AB / G_BA.")
-    return gen, gen
 
 
 def _recon_cyclegan(m, x, add_noise, cycle_from=None, cycle_to=None, **_):
@@ -1254,38 +1240,79 @@ def _gradcam_map(e: Entry, req: ExplainRequest):
     h, w = info["map"]
     return heat, (f"Grad-CAM on the {what}'s layer '{info['layer']}' ({h}x{w} feature map): bright "
                   "regions are the ones that push the model's output the most.")
-
-
 def _self_attention_map(e: Entry, req: ExplainRequest):
-    """Where the discriminator's self-attention looks. target_token "row,col" (image pixels)
-    shows what that one location attends to; otherwise the average over all locations."""
-    if e.name not in ("cgan", "bigan"):
-        raise HTTPException(501, "Self-attention maps are only available for cGAN and BiGAN.")
+    """Reads last_attn from the SelfAttention2d layer in main_project.xai."""
     m = e.model
-    if float(m.D.attn.gamma) == 0.0:       # never trained: the map would be random noise
-        raise HTTPException(501, f"The loaded {e.name} checkpoint has no trained self-attention. "
-                                 f"Set CKPT_{e.name.upper()} to the attention checkpoint and restart.")
-    z, labels = _frontend_latent(e, req), _frontend_labels(e, req)
-    img = _raw_sample(e, z, labels).to(DEVICE)    # same image as /generate for this request
-    if e.name == "cgan":
-        m.D(img, labels.to(DEVICE))
+    if e.name in ("vanilla_gan", "latent_walk_gan"):
+        net = m.generator
+        def run():
+            return _raw_sample(e, _frontend_latent(e, req), None)
+    elif e.name in ("cgan", "bigan"):
+        net = m.D
+        def run():
+            labels = _frontend_labels(e, req)
+            img = _raw_sample(e, _frontend_latent(e, req), labels).to(DEVICE)
+            m.D(img, labels.to(DEVICE) if e.name == "cgan" else m.E(img))
+            return img
     else:
-        m.D(img, m.E(img))
-    attn = m.D.attn.last_attn[0]                  # (N, N): row = query, column = attended
+        net = m
+        def run():
+            x = _decode_input(req.input_image, e).unsqueeze(0)
+            e.reconstruct(m, x, False)
+            return x
+
+    layer = next((l for l in net.modules()
+                  if type(l).__name__.startswith("SelfAttention")), None) if isinstance(net, nn.Module) else None
+    if layer is None:
+        raise HTTPException(501, f"{e.name} has no self-attention layer.")
+    if abs(float(layer.gamma)) < 1e-6:
+        raise HTTPException(501, f"{e.name}: attention was not trained (gamma = 0).")
+
+    layer.last_attn = None
+    img = run()
+    if layer.last_attn is None:
+        raise HTTPException(501, f"{e.name}: the attention layer was not used.")
+
+    attn = layer.last_attn[0].cpu().float()
     side = math.isqrt(attn.size(-1))
     h, w = img.shape[-2:]
     target = _parse_target(req.target_token)
     if target:
         row = min(max(target[0], 0), h - 1) * side // h
         col = min(max(target[1], 0), w - 1) * side // w
-        weights, where = attn[row * side + col], f"pixel {target} attends to"
+        weights = attn[row * side + col]
     else:
-        weights, where = attn.mean(0), "all locations attend to on average"
-    heat = F.interpolate(weights.view(1, 1, side, side).cpu().float(), size=(h, w),
+        weights = attn.mean(0)
+    heat = F.interpolate(weights.view(1, 1, side, side), size=(h, w),
                          mode="bilinear", align_corners=False)[0, 0]
-    heat = (heat - heat.min()) / (heat.max() - heat.min() + 1e-8)
-    return heat, (f"Discriminator self-attention ({side}x{side}): bright regions are what {where}.")
+    return heat, f"Self-attention ({side}x{side}): bright regions receive the most attention."
 
+
+def _latent_dimension_walk_map(e: Entry, req: ExplainRequest):
+    if not e.sample:
+        raise HTTPException(400, "latent_dimension_walk needs a generative model.")
+    z = _frontend_latent(e, req)
+
+    def run(zs):
+        return _raw_sample(e, zs, _frontend_labels(e, req, zs.size(0)))
+
+    token = (req.target_token or "").strip()
+    if token.isdigit() and int(token) < z.size(1):
+        dim = int(token)
+    else:                                    # pick the most influential dimension
+        scores = []
+        for dims in torch.arange(z.size(1)).split(16):
+            low = z.repeat(len(dims), 1)
+            high = low.clone()
+            rows = torch.arange(len(dims))
+            low[rows, dims], high[rows, dims] = -3.0, 3.0
+            scores.append((run(high) - run(low)).abs().mean(dim=(1, 2, 3)))
+        dim = int(torch.cat(scores).argmax())
+
+    zs = z.repeat(7, 1)
+    zs[:, dim] = torch.linspace(-3, 3, 7)
+    heat = run(zs).std(dim=0).mean(dim=0)
+    return heat, f"Walked latent dimension {dim} from -3 to +3: bright pixels change the most."
 
 # Likelihood each autoregressive model was trained with (used by the occlusion method)
 _AR_LIKELIHOOD = {"ar_direct": "bernoulli_logits", "ar_fvsbn": "bernoulli_logits", "ar_nade": "gaussian"}
@@ -1326,8 +1353,9 @@ def frontend_explain(req: ExplainRequest):
     req.seed = _resolve_seed(req.seed)
     req.seed_2 = _resolve_seed(req.seed_2)
     e = _frontend_entry(req.model_id)
+
     if e.kind == "diffusion":
-        allowed = {"cross_attention", "input_perturbation", "channel_ablation"}
+        allowed = {"daam"}
         if req.xai_method not in allowed:
             raise HTTPException(501, f"'{req.xai_method}' is not available for the diffusion model "
                                      f"(available: {sorted(allowed)}).")
@@ -1339,8 +1367,9 @@ def frontend_explain(req: ExplainRequest):
             "summary": summary,
             "scores": _zone_scores(heat) if scores is None else scores,
         }
+
     if e.kind == "autoregressive":
-        allowed = {"input_perturbation", "cross_attention"}
+        allowed = {"integrated_gradients", "cross_attention"}
         if req.xai_method not in allowed:
             raise HTTPException(501, f"'{req.xai_method}' is not available for autoregressive "
                                      f"models (available: {sorted(allowed)}).")
@@ -1353,34 +1382,32 @@ def frontend_explain(req: ExplainRequest):
             "summary": summary,
             "scores": _zone_scores(heat),
         }
-    supported = {"input_perturbation", "latent_traversal", "channel_ablation", "grad_cam",
-                 "self_attention"}
-    if req.xai_method not in supported:
-        raise HTTPException(
-            501, f"XAI method '{req.xai_method}' is not implemented on the backend yet "
-                 f"(available: {sorted(supported)})."
-        )
+
+    methods = {
+        "input_perturbation": _perturbation_map,
+        "latent_traversal": _traversal_map,
+        "latent_dimension_walk": _latent_dimension_walk_map,
+        "channel_ablation": _ablation_map,
+        "grad_cam": _gradcam_map,
+        "self_attention": _self_attention_map,
+        # "cross_attention": _cross_attention_map,   # uncomment if you added that function
+    }
+    if req.xai_method not in methods:
+        raise HTTPException(501, f"'{req.xai_method}' is not available (available: {sorted(methods)}).")
     needs_generator = (req.xai_method == "latent_traversal" and not e.sample) or (
         req.xai_method == "channel_ablation" and not (e.sample or e.name == "cyclegan"))
     if needs_generator:
-        raise HTTPException(400, f"'{req.xai_method}' needs a generative model; "
-                                 f"{req.model_id} is an autoencoder.")
-    fn = {"input_perturbation": _perturbation_map,
-          "latent_traversal": _traversal_map,
-          "channel_ablation": _ablation_map,
-          "grad_cam": _gradcam_map,
-          "self_attention": _self_attention_map}[req.xai_method]
+        raise HTTPException(400, f"'{req.xai_method}' needs a generative model.")
+
     with INFER_LOCK, torch.no_grad():
         _set_eval(e.model)
-        heat, summary = fn(e, req)
+        heat, summary = methods[req.xai_method](e, req)
     return {
         "xai_method": req.xai_method,
         "heatmap_image": _heat_png(heat),
         "summary": summary,
         "scores": _zone_scores(heat),
     }
-
-
 # --------------------------------------------------------------------------- #
 # Gemini agent:  POST /agent/run  (Server-Sent Events)   GET /agent/status
 # The agent logic lives in agent.py; here we only give it tools and stream its steps.
