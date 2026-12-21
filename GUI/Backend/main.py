@@ -85,11 +85,11 @@ NUM_CLASSES = len(CLASS_NAMES)
 
 # Checkpoints: CKPT_DIR/<file>, or override one with env var CKPT_<NAME> (e.g. CKPT_BIGAN=/path/x.pt)
 CKPT_DIR = Path(os.getenv(
-    "CKPT_DIR", r"D:\gans\transparent-objects-fine-tuned-diffusion-models\weights"
+    "CKPT_DIR", r"../../Weights"
 ))
 SAVE_DIR = Path(os.getenv(
     "SAVE_DIR",
-    r"D:\gans\transparent-objects-fine-tuned-diffusion-models\generated_images",
+    r"../../generated_images",
 ))
 
 # Serialises inference: the models are shared and several of them flip train/eval mode.

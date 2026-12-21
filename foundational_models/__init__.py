@@ -12,7 +12,7 @@ from .autoencoders.sparse_ae import SparseAutoencoder
 from .autoencoders.vae import ConvVAE
 from .autoencoders.denoising_ae import DenoisingAutoencoder 
 from .autoencoders.stacked_ae import StackedAutoencoder
-from .gans.diffusion import FineTunedDiffusion
+from foundational_models.diffusion_model.diffusion import FineTunedDiffusion
 from .autoregressive.nade import GaussianNADE
 __all__ = [
     "BiGAN",
