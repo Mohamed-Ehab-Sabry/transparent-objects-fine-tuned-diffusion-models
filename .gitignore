@@ -238,3 +238,4 @@ data/
 .ipynb_checkpoints/
 GUI/Backend/main.py.bak
 transparent-objects-fine-tuned-diffusion-models.rar
+GUI/Backend/a.py
