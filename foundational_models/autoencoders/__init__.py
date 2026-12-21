@@ -1,4 +1,4 @@
-from .Autoencoder import Autoencoder
+from .vanilla_ae.py import Autoencoder
 from .contractive_ae import ContractiveAutoencoder
 from .denoising_ae import DenoisingAutoencoder
 from .sparse_ae import SparseAutoencoder
