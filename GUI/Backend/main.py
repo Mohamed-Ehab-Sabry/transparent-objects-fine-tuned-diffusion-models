@@ -362,10 +362,15 @@ def _recon_default(m, x, add_noise, **_):
 
 
 def _recon_denoising(m, x, add_noise, **_):
+    """Rows shown under the original: [noisy input, reconstruction] when add_noise, else [reconstruction]."""
     if add_noise:
-        noisy = m.add_noise(x)
-        return [noisy, m.reconstruct(noisy, add_noise=False)]
-    return [m.reconstruct(x, add_noise=False)]
+        if hasattr(m, "add_noise"):                        # older class
+            noisy = m.add_noise(x)
+        else:                                              # same corruption as training: x + N(0, noise_std)
+            xd = x.to(getattr(m, "device", DEVICE))
+            noisy = (xd + float(getattr(m, "noise_std", 0.15)) * torch.randn_like(xd)).clamp(0.0, 1.0)
+        return [noisy.detach().cpu(), m.reconstruct(noisy, add_noise=False).detach().cpu()]
+    return [m.reconstruct(x, add_noise=False).detach().cpu()]
 
 
 @dataclass
@@ -468,7 +473,7 @@ REGISTRY: dict[str, Entry] = {e.name: e for e in [
     Entry("contractive_ae", "autoencoder", _build_contractive_ae, "contractive_ae_gans.pt", UNIT,
           img_size=FLAT_AE_SIZE, reconstruct=_recon_default),
     Entry("denoising_ae", "autoencoder", _build_denoising_ae, "denoising_ae_gans.pt", UNIT,
-          img_size=FLAT_AE_SIZE, reconstruct=_recon_default),
+          img_size=FLAT_AE_SIZE, reconstruct=_recon_denoising),
     Entry("sparse_ae", "autoencoder", _build_sparse_ae, "sparse_ae_gans.pt", UNIT,
           img_size=FLAT_AE_SIZE, reconstruct=_recon_default),
     Entry("stacked_ae", "autoencoder", _build_stacked_ae, "stacked_autoencoder.pt", TANH,
@@ -1177,21 +1182,33 @@ def _gradcam_map(e: Entry, req: ExplainRequest):
             what = "decoder"
         else:
             x = _decode_input(req.input_image, e).unsqueeze(0).to(DEVICE)
-            if name == "stacked_ae":
-                heat, info = gc.gradcam(m.encoder, m.encoder, x, score="sq_sum", prefer="last")
-                what = "encoder"
-            elif name == "cyclegan":
+            if name == "cyclegan":
                 fn, module = _cyclegan_generator(m, req.cycle_from, req.cycle_to)
                 if module is None:
                     raise HTTPException(501, "The CycleGAN generator is not an nn.Module.")
                 heat, info = gc.gradcam(fn, module, x, score="sq_mean", prefer="bottleneck")
                 what = "generator"
-            else:                                        # MLP autoencoders: no conv layers
-                enc = m.E if name == "vanilla_ae" else (lambda t: m.encoder(t.flatten(1)))
-                heat = gc.saliency(enc, x)
-                return heat, ("This autoencoder is fully connected (no convolutional layers), so "
-                              "Grad-CAM is not defined. Showing input x gradient saliency of the "
-                              "latent code instead: bright pixels drive the code the most.")
+            else:
+                # Autoencoders. A convolutional encoder gets real Grad-CAM; a fully-connected one
+                # (the vanilla Autoencoder) has no feature maps, so it gets input x gradient saliency.
+                encoder = getattr(m, "encoder", None)
+                if encoder is None:
+                    encoder = getattr(m, "E", None)
+                if not isinstance(encoder, nn.Module):
+                    raise HTTPException(501, "Could not find this autoencoder's encoder.")
+                if any(isinstance(layer, nn.Conv2d) for layer in encoder.modules()):
+                    heat, info = gc.gradcam(encoder, encoder, x, score="sq_sum", prefer="last")
+                    what = "encoder"
+                else:
+                    def enc_fn(t):
+                        try:
+                            return encoder(t)
+                        except RuntimeError:               # encoder without its own Flatten
+                            return encoder(t.flatten(1))
+                    heat = gc.saliency(enc_fn, x)
+                    return heat, ("This autoencoder is fully connected (no convolutional layers), so "
+                                  "Grad-CAM is not defined. Showing input x gradient saliency of the "
+                                  "latent code instead: bright pixels drive the code the most.")
     except (RuntimeError, TypeError, ValueError) as exc:
         raise HTTPException(501, f"Grad-CAM failed: {exc}")
     h, w = info["map"]
@@ -1199,11 +1216,16 @@ def _gradcam_map(e: Entry, req: ExplainRequest):
                   "regions are the ones that push the model's output the most.")
 
 
+# Likelihood each autoregressive model was trained with (used by the occlusion method)
+_AR_LIKELIHOOD = {"ar_direct": "bernoulli_logits", "ar_fvsbn": "bernoulli_logits", "ar_nade": "gaussian"}
+
+
 def _autoregressive_explain(e: Entry, req: ExplainRequest):
     xai = _xai_package().autoregressive
+    shape = NADE_SHAPE if e.name == "ar_nade" else AR_SHAPE    # NADE: 3x16x16, Direct/FVSBN: 1x16x16
     torch.manual_seed(42 if req.seed is None else req.seed)
     sample = e.sample(e.model, None, None)[:1]            # the same sample /generate shows
-    image = sample[:, :AR_SHAPE[0]].to(DEVICE)            # the model's own channel count
+    image = sample[:, :shape[0]].to(DEVICE)               # the model's own channel count
     try:
         if req.xai_method == "cross_attention":
             target = _parse_target(req.target_token)
@@ -1215,7 +1237,8 @@ def _autoregressive_explain(e: Entry, req: ExplainRequest):
                               "the Direct model.")
             return heat, (f"Pixel dependency: how strongly the conditional distribution of {where} "
                           "depends on each earlier pixel. Bright pixels are relied on the most.")
-        heat, info = xai.likelihood_occlusion_map(e.model, image)
+        heat, info = xai.likelihood_occlusion_map(e.model, image,
+                                                  likelihood=_AR_LIKELIHOOD.get(e.name, "auto"))
         if float(heat.max()) <= 1e-9:
             return heat, ("Hiding patches did not change the model's probabilities at all: it treats "
                           "every pixel as independent (expected for the Direct model).")

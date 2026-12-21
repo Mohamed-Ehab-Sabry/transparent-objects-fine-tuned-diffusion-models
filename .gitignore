@@ -236,3 +236,5 @@ data/
 
 # Jupyter clutter
 .ipynb_checkpoints/
+GUI/Backend/main.py.bak
+transparent-objects-fine-tuned-diffusion-models.rar
