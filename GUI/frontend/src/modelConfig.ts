@@ -17,7 +17,8 @@ export type XaiMethodId =
   | 'cross_attention'    // Diffusion & Autoregressive
   | 'grad_cam'           // GANs & Autoencoders
   | 'latent_traversal'   // GANs & VAE
-  | 'channel_ablation';  // Diffusion & GANs
+  | 'channel_ablation'  // Diffusion & GANs
+  | 'self_attention';   // cGAN & BiGAN
 
 export interface ModelSpec {
   id: string;
@@ -65,6 +66,12 @@ export const XAI_METHODS: Record<
     description:
       'Mutes top internal feature channels to verify which neurons render see-through refraction.',
   },
+  self_attention: {
+    name: 'Self-Attention Map',
+    badge: 'cGAN & BiGAN',
+    description:
+      'Shows which image regions receive the most attention in the discriminator.',
+  },
 };
 
 export const MODELS: ModelSpec[] = [
@@ -96,7 +103,7 @@ export const MODELS: ModelSpec[] = [
     inputMode: 'class_seed',
     outputMode: 'single',
     description: 'Generates a transparent object conditioned on a selected object class.',
-    supportedXai: ['input_perturbation', 'grad_cam', 'latent_traversal', 'channel_ablation'],
+    supportedXai: ['input_perturbation', 'grad_cam', 'latent_traversal', 'channel_ablation', 'self_attention'],
   },
   {
     id: 'bigan',
@@ -105,7 +112,7 @@ export const MODELS: ModelSpec[] = [
     inputMode: 'seed_only',
     outputMode: 'single',
     description: 'Generates transparent objects from noise while learning an inverse encoder mapping.',
-    supportedXai: ['input_perturbation', 'grad_cam', 'latent_traversal'],
+    supportedXai: ['input_perturbation', 'grad_cam', 'latent_traversal', 'self_attention'],
   },
   {
     id: 'cyclegan',

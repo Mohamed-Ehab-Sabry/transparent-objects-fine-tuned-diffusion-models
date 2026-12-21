@@ -100,7 +100,9 @@ MAX_DIFFUSION_IMAGES = 4
 TANH = (-1.0, 1.0)   # models whose output layer is Tanh
 UNIT = (0.0, 1.0)    # models whose output layer is Sigmoid
 
-
+def _resolve_seed(seed: int | None) -> int:
+    """None -> a fresh random seed, so every click differs and the used seed can be returned."""
+    return int(torch.randint(0, 2**31 - 1, (1,)).item()) if seed is None else int(seed)
 # --------------------------------------------------------------------------- #
 # Model builders. Hyper-parameters MUST match the ones used at training time.
 # --------------------------------------------------------------------------- #
@@ -315,7 +317,17 @@ def _load_module(model: nn.Module, ckpt: Any) -> None:
             if key in ckpt:
                 state = ckpt[key]
                 break
-    model.load_state_dict(state)
+    # Checkpoints saved before self-attention was added have no "*.attn.*" weights. gamma
+    # starts at 0, so attention is then a no-op and the old model gives the same output.
+    result = model.load_state_dict(state, strict=False)
+    missing = [k for k in result.missing_keys if ".attn." not in k]
+    if missing or result.unexpected_keys:
+        raise RuntimeError(f"checkpoint does not match the model: missing {missing}, "
+                           f"unexpected {list(result.unexpected_keys)}")
+    if result.missing_keys:
+        attn_modules = {k.rsplit(".attn.", 1)[0] for k in result.missing_keys}
+        log.warning("checkpoint has no self-attention weights for %s; attention is inactive there",
+                    sorted(attn_modules))
 
 
 def _load_gan_wrapper(model: Any, ckpt: dict) -> None:
@@ -462,9 +474,9 @@ class Entry:
 REGISTRY: dict[str, Entry] = {e.name: e for e in [
     Entry("diffusion_ft", "diffusion", _no_build, "lora_epoch_12", TANH, img_size=512,
           custom_load=_load_diffusion),
-    Entry("cgan", "gan", _build_cgan, "cgan_model_epoch_200.pt", TANH, latent_dim=128,
+    Entry("cgan", "gan", _build_cgan, "cgan_model_epoch_250.pt", TANH, latent_dim=128,
           conditional=True, sample=_sample_cgan),
-    Entry("bigan", "gan", _build_bigan, "bigan_model_epoch_200.pt", TANH, latent_dim=128,
+    Entry("bigan", "gan", _build_bigan, "bigan_model_epoch_251.pt", TANH, latent_dim=128,
           sample=_sample_bigan, reconstruct=_recon_default),
     Entry("vanilla_gan", "gan", _build_vanilla_gan, "vanilla_gan.pt", TANH, latent_dim=100,
           sample=_sample_generator, load=_load_gan_wrapper),
@@ -849,8 +861,8 @@ class FrontendBase(BaseModel):
     prompt: str | None = None            # diffusion only (unused here)
     latent_z: float = 0.0
     latent_z2: float = 0.0
-    seed: int | None = 42
-    seed_2: int | None = 42
+    seed: int | None = None
+    seed_2: int | None = None
     alpha: float = 0.5
     target_class: str | None = "cup"
     cycle_from: str | None = "cup"       # CycleGAN direction
@@ -908,9 +920,12 @@ def _direction(dim: int) -> torch.Tensor:
 
 
 def _latent(dim: int, seed: int | None, s: float) -> torch.Tensor:
-    """Seeded latent vector [1, dim] shifted along the fixed slider direction."""
-    return _noise(1, dim, seed) + s * LATENT_STEP * math.sqrt(dim) * _direction(dim)
-
+    """z=0 -> the seed's latent; z=+3 -> seed+1's latent; z=-3 -> seed+2's latent (slerp, stays on the prior)."""
+    seed = _resolve_seed(seed)
+    z0 = _noise(1, dim, seed)
+    other = _noise(1, dim, seed + (1 if s >= 0 else 2))
+    t = torch.tensor([min(abs(float(s)) / 3.0, 1.0)])
+    return _slerp(z0, other, t)
 
 def _frontend_latent(e: Entry, req: FrontendBase) -> torch.Tensor:
     z = _latent(e.latent_dim, req.seed, req.latent_z)
@@ -967,13 +982,19 @@ def _frontend_run(e: Entry, req: FrontendBase) -> list[Image.Image]:
 
 @app.post("/generate")
 def frontend_generate(req: FrontendRequest):
+    req.seed = _resolve_seed(req.seed)
+    req.seed_2 = _resolve_seed(req.seed_2)
     e = _frontend_entry(req.model_id)
     imgs = _frontend_run(e, req)
-    return {"model_id": req.model_id, "images": [_data_url(i) for i in imgs]}
+    return {"model_id": req.model_id, "seed": req.seed, "seed_2": req.seed_2,
+            "images": [_data_url(i) for i in imgs]}
+
 
 
 @app.post("/compare")
 def frontend_compare(req: CompareRequest):
+    req.seed = _resolve_seed(req.seed)
+    req.seed_2 = _resolve_seed(req.seed_2)
     results: dict[str, list[str]] = {}
     errors: dict[str, str] = {}
     for family, model_id in req.selected_models.items():
@@ -984,8 +1005,7 @@ def frontend_compare(req: CompareRequest):
             errors[family] = f"{model_id}: {exc.detail}"
     if not results:
         raise HTTPException(503, "; ".join(errors.values()) or "No models selected.")
-    return {"results": results, "errors": errors}
-
+    return {"results": results, "errors": errors, "seed": req.seed, "seed_2": req.seed_2}
 
 # ------------------------------- XAI --------------------------------------- #
 def _heat_png(heat: torch.Tensor) -> str:
@@ -1216,6 +1236,37 @@ def _gradcam_map(e: Entry, req: ExplainRequest):
                   "regions are the ones that push the model's output the most.")
 
 
+def _self_attention_map(e: Entry, req: ExplainRequest):
+    """Where the discriminator's self-attention looks. target_token "row,col" (image pixels)
+    shows what that one location attends to; otherwise the average over all locations."""
+    if e.name not in ("cgan", "bigan"):
+        raise HTTPException(501, "Self-attention maps are only available for cGAN and BiGAN.")
+    m = e.model
+    if float(m.D.attn.gamma) == 0.0:       # never trained: the map would be random noise
+        raise HTTPException(501, f"The loaded {e.name} checkpoint has no trained self-attention. "
+                                 f"Set CKPT_{e.name.upper()} to the attention checkpoint and restart.")
+    z, labels = _frontend_latent(e, req), _frontend_labels(e, req)
+    img = _raw_sample(e, z, labels).to(DEVICE)    # same image as /generate for this request
+    if e.name == "cgan":
+        m.D(img, labels.to(DEVICE))
+    else:
+        m.D(img, m.E(img))
+    attn = m.D.attn.last_attn[0]                  # (N, N): row = query, column = attended
+    side = math.isqrt(attn.size(-1))
+    h, w = img.shape[-2:]
+    target = _parse_target(req.target_token)
+    if target:
+        row = min(max(target[0], 0), h - 1) * side // h
+        col = min(max(target[1], 0), w - 1) * side // w
+        weights, where = attn[row * side + col], f"pixel {target} attends to"
+    else:
+        weights, where = attn.mean(0), "all locations attend to on average"
+    heat = F.interpolate(weights.view(1, 1, side, side).cpu().float(), size=(h, w),
+                         mode="bilinear", align_corners=False)[0, 0]
+    heat = (heat - heat.min()) / (heat.max() - heat.min() + 1e-8)
+    return heat, (f"Discriminator self-attention ({side}x{side}): bright regions are what {where}.")
+
+
 # Likelihood each autoregressive model was trained with (used by the occlusion method)
 _AR_LIKELIHOOD = {"ar_direct": "bernoulli_logits", "ar_fvsbn": "bernoulli_logits", "ar_nade": "gaussian"}
 
@@ -1250,6 +1301,8 @@ def _autoregressive_explain(e: Entry, req: ExplainRequest):
 
 @app.post("/explain")
 def frontend_explain(req: ExplainRequest):
+    req.seed = _resolve_seed(req.seed)
+    req.seed_2 = _resolve_seed(req.seed_2)
     e = _frontend_entry(req.model_id)
     if e.kind == "diffusion":
         allowed = {"cross_attention", "input_perturbation", "channel_ablation"}
@@ -1278,7 +1331,8 @@ def frontend_explain(req: ExplainRequest):
             "summary": summary,
             "scores": _zone_scores(heat),
         }
-    supported = {"input_perturbation", "latent_traversal", "channel_ablation", "grad_cam"}
+    supported = {"input_perturbation", "latent_traversal", "channel_ablation", "grad_cam",
+                 "self_attention"}
     if req.xai_method not in supported:
         raise HTTPException(
             501, f"XAI method '{req.xai_method}' is not implemented on the backend yet "
@@ -1292,7 +1346,8 @@ def frontend_explain(req: ExplainRequest):
     fn = {"input_perturbation": _perturbation_map,
           "latent_traversal": _traversal_map,
           "channel_ablation": _ablation_map,
-          "grad_cam": _gradcam_map}[req.xai_method]
+          "grad_cam": _gradcam_map,
+          "self_attention": _self_attention_map}[req.xai_method]
     with INFER_LOCK, torch.no_grad():
         _set_eval(e.model)
         heat, summary = fn(e, req)
