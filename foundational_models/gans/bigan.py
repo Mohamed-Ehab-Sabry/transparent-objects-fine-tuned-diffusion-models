@@ -5,6 +5,8 @@ import matplotlib.pyplot as plt
 from torchvision.utils import make_grid
 from tqdm.auto import tqdm
 
+from .conditional_gan import SelfAttention
+
 class BiGANEncoder(nn.Module):
     """Encodes input image x (3x128x128) into latent vector z = E(x)."""
     def __init__(self, input_shape: tuple[int, int, int] = (3, 128, 128), latent_dim: int = 128, base_channels: int = 32):
@@ -37,9 +39,11 @@ class BiGANEncoder(nn.Module):
             nn.LeakyReLU(0.2, inplace=True),
         )
         self.fc = nn.Linear(512, latent_dim)
+        self.attn = SelfAttention(base_channels * 2)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        feat = self.conv(x).view(x.size(0), -1)
+        h = self.attn(self.conv[:5](x))          # attention at 32x32
+        feat = self.conv[5:](h).view(x.size(0), -1)
         return self.fc(feat)
 
 
@@ -91,10 +95,12 @@ class BiGANDecoder(nn.Module):
             layers.append(nn.Sigmoid())
 
         self.deconv = nn.Sequential(*layers)
+        self.attn = SelfAttention(base_channels * 2)
 
     def forward(self, z: torch.Tensor) -> torch.Tensor:
         x = self.fc(z).view(z.size(0), -1, 4, 4)
-        return self.deconv(x)
+        x = self.attn(self.deconv[:9](x))        # attention at 32x32
+        return self.deconv[9:](x)
 
 
 class BiGANDiscriminator(nn.Module):
@@ -140,9 +146,11 @@ class BiGANDiscriminator(nn.Module):
             nn.Dropout(0.2),
             nn.Linear(512, 1),
         )
+        self.attn = SelfAttention(base_channels * 2)
 
     def forward(self, x: torch.Tensor, z: torch.Tensor) -> torch.Tensor:
-        x_feat = self.x_net(x).view(x.size(0), -1)
+        h = self.attn(self.x_net[:5](x))         # attention at 32x32
+        x_feat = self.x_net[5:](h).view(x.size(0), -1)
         z_feat = self.z_net(z)
         joint = torch.cat((x_feat, z_feat), dim=1)
         return self.joint_net(joint)

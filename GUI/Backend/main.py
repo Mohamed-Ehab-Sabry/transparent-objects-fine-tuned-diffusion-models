@@ -191,7 +191,9 @@ FRONTEND_IDS = {
 _PRIMARY_FRONTEND_ID = {v: k for k, v in reversed(list(FRONTEND_IDS.items()))}
 _PRIMARY_FRONTEND_ID["cgan"] = "conditional_gan"
 
-
+def _resolve_seed(seed: int | None) -> int:
+    """None -> a fresh random seed, so every click differs and the used seed can be returned."""
+    return int(torch.randint(0, 2**31 - 1, (1,)).item()) if seed is None else int(seed)
 # --------------------------------------------------------------------------- #
 # Checkpoint helpers
 # --------------------------------------------------------------------------- #
@@ -511,6 +513,77 @@ def _sample_ar(m, z, y):
     raise HTTPException(501, "The autoregressive class needs sample(n) or generate(n).")
 
 
+
+def _cyclegan_generator(m, cycle_from=None, cycle_to=None):
+    """(callable x -> translated x, nn.Module holding its layers). A->B when from-index <= to-index."""
+    a2b = _cls_idx(cycle_from, 0) <= _cls_idx(cycle_to, 1)
+    if hasattr(m, "translate"):
+        return (lambda x: m.translate(x, "AB" if a2b else "BA")), (m if isinstance(m, nn.Module) else None)
+    names = ("G_AB", "G_A2B", "gen_AB", "netG_A2B", "G_A") if a2b else \
+            ("G_BA", "G_B2A", "gen_BA", "netG_B2A", "G_B")
+    gen = next((getattr(m, n) for n in names if hasattr(m, n)), None)
+    if gen is None:
+        raise HTTPException(501, "The CycleGAN class must expose translate(x, 'AB'|'BA') "
+                                 "or generators G_AB / G_BA.")
+    return gen, gen
+
+
+def _recon_cyclegan(m, x, add_noise, cycle_from=None, cycle_to=None, **_):
+    """Translate an image between two classes/domains."""
+    fn, _module = _cyclegan_generator(m, cycle_from, cycle_to)
+    return [fn(x.to(DEVICE)).detach().cpu()]
+
+
+# --------------------------------------------------------------------------- #
+# Checkpoint loaders
+# --------------------------------------------------------------------------- #
+def _load_module(model: nn.Module, ckpt: Any) -> None:
+    """Whole-model state dict, bare or wrapped in model_state_dict / model / state_dict."""
+    state = ckpt
+    if isinstance(ckpt, dict):
+        for key in ("model_state_dict", "model", "state_dict"):
+            if key in ckpt:
+                state = ckpt[key]
+                break
+    # Checkpoints saved before self-attention was added have no "*.attn.*" weights. gamma
+    # starts at 0, so attention is then a no-op and the old model gives the same output.
+    result = model.load_state_dict(state, strict=False)
+    missing = [k for k in result.missing_keys if ".attn." not in k]
+    if missing or result.unexpected_keys:
+        raise RuntimeError(f"checkpoint does not match the model: missing {missing}, "
+                           f"unexpected {list(result.unexpected_keys)}")
+    if result.missing_keys:
+        attn_modules = {k.rsplit(".attn.", 1)[0] for k in result.missing_keys}
+        log.warning("checkpoint has no self-attention weights for %s; attention is inactive there",
+                    sorted(attn_modules))
+
+
+def _load_gan_wrapper(model: Any, ckpt: dict) -> None:
+    """VanillaGAN / LatentWalkGAN are plain classes. The generator is needed to serve; the
+    discriminator is also loaded (when present) for Discriminator Grad-CAM."""
+    model.generator.load_state_dict(ckpt["generator"])
+    model._d_loaded = False
+    if "discriminator" in ckpt:
+        try:
+            model.discriminator.load_state_dict(ckpt["discriminator"])
+            model._d_loaded = True
+        except Exception as exc:  # noqa: BLE001
+            log.warning("discriminator weights not loaded (Grad-CAM disabled): %s", exc)
+
+
+def _set_eval(model: Any) -> None:
+    if isinstance(model, nn.Module):
+        model.eval()
+    else:
+        for attr in ("generator", "discriminator"):
+            if hasattr(model, attr):
+                getattr(model, attr).eval()
+
+
+# --------------------------------------------------------------------------- #
+# Per-model operations
+# --------------------------------------------------------------------------- #
+# sample(model, z[B, D], labels | None) -> images[B, C, H, W]
 def _sample_cgan(m, z, y):
     return m.generate(y, noise=z)
 
@@ -533,11 +606,15 @@ def _recon_vae(m, x, add_noise, **_):
 
 
 def _recon_denoising(m, x, add_noise, **_):
+    """Rows shown under the original: [noisy input, reconstruction] when add_noise, else [reconstruction]."""
     if add_noise:
-        std = float(getattr(m, "noise_std", 0.15))
-        noisy = (x + std * torch.randn_like(x)).clamp(0.0, 1.0)
-        return [noisy, m.reconstruct(noisy, add_noise=False)]
-    return [m.reconstruct(x, add_noise=False)]
+        if hasattr(m, "add_noise"):                        # older class
+            noisy = m.add_noise(x)
+        else:                                              # same corruption as training: x + N(0, noise_std)
+            xd = x.to(getattr(m, "device", DEVICE))
+            noisy = (xd + float(getattr(m, "noise_std", 0.15)) * torch.randn_like(xd)).clamp(0.0, 1.0)
+        return [noisy.detach().cpu(), m.reconstruct(noisy, add_noise=False).detach().cpu()]
+    return [m.reconstruct(x, add_noise=False).detach().cpu()]
 
 
 def _class_index(name: str | None, what: str = "target_class") -> int:
@@ -717,10 +794,10 @@ class Entry:
 
 REGISTRY: dict[str, Entry] = {e.name: e for e in [
     Entry("diffusion_ft", "diffusion", _no_build, "lora_epoch_12", TANH, img_size=512,
-          custom_load=_load_diffusion, lazy=True),
-    Entry("cgan", "gan", _build_cgan, "cgan.pt", TANH, latent_dim=128,
+          custom_load=_load_diffusion),
+    Entry("cgan", "gan", _build_cgan, "cgan_model_epoch_250.pt", TANH, latent_dim=128,
           conditional=True, sample=_sample_cgan),
-    Entry("bigan", "gan", _build_bigan, "bigan.pt", TANH, latent_dim=128,
+    Entry("bigan", "gan", _build_bigan, "bigan_model_epoch_251.pt", TANH, latent_dim=128,
           sample=_sample_bigan, reconstruct=_recon_default),
     Entry("vanilla_gan", "gan", _build_vanilla_gan, "vanilla_gan.pt", TANH, latent_dim=100,
           sample=_sample_generator, load=_load_gan_wrapper),
@@ -1143,12 +1220,12 @@ def bigan_reconstruct(file: UploadFile = File(...)):
 # PRISM frontend compatibility layer
 # =========================================================================== #
 class FrontendBase(BaseModel):
-    prompt: str | None = None
-    latent_z: float = Field(0.0, ge=-10.0, le=10.0)
-    latent_z2: float = Field(0.0, ge=-10.0, le=10.0)
-    seed: int | None = Field(42, ge=0, le=MAX_SEED)
-    seed_2: int | None = Field(42, ge=0, le=MAX_SEED)
-    alpha: float = Field(0.5, ge=0.0, le=1.0)
+    prompt: str | None = None            # diffusion only (unused here)
+    latent_z: float = 0.0
+    latent_z2: float = 0.0
+    seed: int | None = None
+    seed_2: int | None = None
+    alpha: float = 0.5
     target_class: str | None = "cup"
     cycle_from: str | None = "cup"
     cycle_to: str | None = "bottle"
@@ -1185,11 +1262,13 @@ def _direction(dim: int) -> torch.Tensor:
     return F.normalize(_noise(1, dim, 1234), dim=1)
 
 
-def _latent(dim: int | None, seed: int | None, s: float) -> torch.Tensor:
-    if not dim:
-        raise HTTPException(500, "This model has no known latent dimension.")
-    return _noise(1, dim, seed) + s * LATENT_STEP * math.sqrt(dim) * _direction(dim)
-
+def _latent(dim: int, seed: int | None, s: float) -> torch.Tensor:
+    """z=0 -> the seed's latent; z=+3 -> seed+1's latent; z=-3 -> seed+2's latent (slerp, stays on the prior)."""
+    seed = _resolve_seed(seed)
+    z0 = _noise(1, dim, seed)
+    other = _noise(1, dim, seed + (1 if s >= 0 else 2))
+    t = torch.tensor([min(abs(float(s)) / 3.0, 1.0)])
+    return _slerp(z0, other, t)
 
 def _frontend_latent(e: Entry, req: FrontendBase) -> torch.Tensor:
     z = _latent(e.latent_dim, req.seed, req.latent_z)
@@ -1232,16 +1311,20 @@ def _frontend_run(e: Entry, req: FrontendBase) -> list[Image.Image]:
 @app.post("/generate")
 @_guard
 def frontend_generate(req: FrontendRequest):
+    req.seed = _resolve_seed(req.seed)
+    req.seed_2 = _resolve_seed(req.seed_2)
     e = _frontend_entry(req.model_id)
     imgs = _frontend_run(e, req)
-    return {"model_id": req.model_id, "images": [_data_url(i) for i in imgs]}
+    return {"model_id": req.model_id, "seed": req.seed, "seed_2": req.seed_2,
+            "images": [_data_url(i) for i in imgs]}
+
 
 
 @app.post("/compare")
 @_guard
 def frontend_compare(req: CompareRequest):
-    if not req.selected_models:
-        raise HTTPException(422, "selected_models is empty.")
+    req.seed = _resolve_seed(req.seed)
+    req.seed_2 = _resolve_seed(req.seed_2)
     results: dict[str, list[str]] = {}
     errors: dict[str, str] = {}
     for family, model_id in req.selected_models.items():
@@ -1254,9 +1337,8 @@ def frontend_compare(req: CompareRequest):
             log.exception("compare failed for %s", model_id)
             errors[family] = f"{model_id}: {type(exc).__name__}: {exc}"
     if not results:
-        raise HTTPException(503, "; ".join(errors.values()))
-    return {"results": results, "errors": errors}
-
+        raise HTTPException(503, "; ".join(errors.values()) or "No models selected.")
+    return {"results": results, "errors": errors, "seed": req.seed, "seed_2": req.seed_2}
 
 # ------------------------------- XAI --------------------------------------- #
 _XAI_ERRORS = (RuntimeError, TypeError, ValueError, KeyError, IndexError, AttributeError)
@@ -1580,17 +1662,116 @@ def _parse_target(token: str | None) -> tuple[int, int] | None:
         r, c = (int(v) for v in token.replace(" ", "").split(","))
         return r, c
     except ValueError:
-        raise HTTPException(422, "target_token must look like 'row,col' (for example '8,8').")
+        return None
+
+
+def _gradcam_map(e: Entry, req: ExplainRequest):
+    gc = _xai_package().grad_cam
+    m, name = e.model, e.name
+    try:
+        if name in ("vanilla_gan", "latent_walk_gan", "cgan", "bigan"):
+            # Discriminator Grad-CAM on the image that was generated for this request
+            if getattr(m, "_d_loaded", True) is False:
+                raise HTTPException(501, "This checkpoint has no discriminator weights, so "
+                                         "Discriminator Grad-CAM is unavailable.")
+            z, labels = _frontend_latent(e, req), _frontend_labels(e, req)
+            img = _raw_sample(e, z, labels).to(DEVICE)
+            if name == "cgan":
+                lab = labels.to(DEVICE)
+                disc, fn = m.D, (lambda t: m.D(t, lab))
+            elif name == "bigan":
+                with torch.no_grad():
+                    code = m.E(img)
+                disc, fn = m.D, (lambda t: m.D(t, code))
+            else:
+                disc = fn = m.discriminator
+            heat, info = gc.gradcam(fn, disc, img, score="mean", prefer="last")
+            what = "discriminator"
+        elif name == "vae":
+            z = _frontend_latent(e, req).to(DEVICE)
+            module = getattr(m, "decoder", m)
+            if not isinstance(module, nn.Module):
+                raise HTTPException(501, "The VAE decoder is not an nn.Module.")
+            heat, info = gc.gradcam(lambda t: _vae_decode(m, t), module, z, score="sq_mean",
+                                    prefer="bottleneck")
+            what = "decoder"
+        else:
+            x = _decode_input(req.input_image, e).unsqueeze(0).to(DEVICE)
+            if name == "cyclegan":
+                fn, module = _cyclegan_generator(m, req.cycle_from, req.cycle_to)
+                if module is None:
+                    raise HTTPException(501, "The CycleGAN generator is not an nn.Module.")
+                heat, info = gc.gradcam(fn, module, x, score="sq_mean", prefer="bottleneck")
+                what = "generator"
+            else:
+                # Autoencoders. A convolutional encoder gets real Grad-CAM; a fully-connected one
+                # (the vanilla Autoencoder) has no feature maps, so it gets input x gradient saliency.
+                encoder = getattr(m, "encoder", None)
+                if encoder is None:
+                    encoder = getattr(m, "E", None)
+                if not isinstance(encoder, nn.Module):
+                    raise HTTPException(501, "Could not find this autoencoder's encoder.")
+                if any(isinstance(layer, nn.Conv2d) for layer in encoder.modules()):
+                    heat, info = gc.gradcam(encoder, encoder, x, score="sq_sum", prefer="last")
+                    what = "encoder"
+                else:
+                    def enc_fn(t):
+                        try:
+                            return encoder(t)
+                        except RuntimeError:               # encoder without its own Flatten
+                            return encoder(t.flatten(1))
+                    heat = gc.saliency(enc_fn, x)
+                    return heat, ("This autoencoder is fully connected (no convolutional layers), so "
+                                  "Grad-CAM is not defined. Showing input x gradient saliency of the "
+                                  "latent code instead: bright pixels drive the code the most.")
+    except (RuntimeError, TypeError, ValueError) as exc:
+        raise HTTPException(501, f"Grad-CAM failed: {exc}")
+    h, w = info["map"]
+    return heat, (f"Grad-CAM on the {what}'s layer '{info['layer']}' ({h}x{w} feature map): bright "
+                  "regions are the ones that push the model's output the most.")
+
+
+def _self_attention_map(e: Entry, req: ExplainRequest):
+    """Where the discriminator's self-attention looks. target_token "row,col" (image pixels)
+    shows what that one location attends to; otherwise the average over all locations."""
+    if e.name not in ("cgan", "bigan"):
+        raise HTTPException(501, "Self-attention maps are only available for cGAN and BiGAN.")
+    m = e.model
+    if float(m.D.attn.gamma) == 0.0:       # never trained: the map would be random noise
+        raise HTTPException(501, f"The loaded {e.name} checkpoint has no trained self-attention. "
+                                 f"Set CKPT_{e.name.upper()} to the attention checkpoint and restart.")
+    z, labels = _frontend_latent(e, req), _frontend_labels(e, req)
+    img = _raw_sample(e, z, labels).to(DEVICE)    # same image as /generate for this request
+    if e.name == "cgan":
+        m.D(img, labels.to(DEVICE))
+    else:
+        m.D(img, m.E(img))
+    attn = m.D.attn.last_attn[0]                  # (N, N): row = query, column = attended
+    side = math.isqrt(attn.size(-1))
+    h, w = img.shape[-2:]
+    target = _parse_target(req.target_token)
+    if target:
+        row = min(max(target[0], 0), h - 1) * side // h
+        col = min(max(target[1], 0), w - 1) * side // w
+        weights, where = attn[row * side + col], f"pixel {target} attends to"
+    else:
+        weights, where = attn.mean(0), "all locations attend to on average"
+    heat = F.interpolate(weights.view(1, 1, side, side).cpu().float(), size=(h, w),
+                         mode="bilinear", align_corners=False)[0, 0]
+    heat = (heat - heat.min()) / (heat.max() - heat.min() + 1e-8)
+    return heat, (f"Discriminator self-attention ({side}x{side}): bright regions are what {where}.")
+
+
+# Likelihood each autoregressive model was trained with (used by the occlusion method)
+_AR_LIKELIHOOD = {"ar_direct": "bernoulli_logits", "ar_fvsbn": "bernoulli_logits", "ar_nade": "gaussian"}
 
 
 def _autoregressive_explain(e: Entry, req: ExplainRequest):
-    xai = _xai_module("autoregressive")
-    dependency = _xai_fn(xai, "pixel_dependency_map")
-    occlusion = _xai_fn(xai, "likelihood_occlusion_map")
-    channels = _ar_shape(e.model)[0]
+    xai = _xai_package().autoregressive
+    shape = NADE_SHAPE if e.name == "ar_nade" else AR_SHAPE    # NADE: 3x16x16, Direct/FVSBN: 1x16x16
     torch.manual_seed(42 if req.seed is None else req.seed)
-    with torch.no_grad():
-        image = _raw_sample(e, None, None)[:1, :channels].to(DEVICE)
+    sample = e.sample(e.model, None, None)[:1]            # the same sample /generate shows
+    image = sample[:, :shape[0]].to(DEVICE)               # the model's own channel count
     try:
         if req.xai_method == "cross_attention":
             target = _parse_target(req.target_token)
@@ -1602,8 +1783,9 @@ def _autoregressive_explain(e: Entry, req: ExplainRequest):
                               "the Direct model.")
             return heat, (f"Pixel dependency: how strongly the conditional distribution of {where} "
                           "depends on each earlier pixel. Bright pixels are relied on the most.")
-        heat, info = _grad_call(occlusion, e.model, image)
-        if float(torch.nan_to_num(heat.detach().float()).max()) <= 1e-9:
+        heat, info = xai.likelihood_occlusion_map(e.model, image,
+                                                  likelihood=_AR_LIKELIHOOD.get(e.name, "auto"))
+        if float(heat.max()) <= 1e-9:
             return heat, ("Hiding patches did not change the model's probabilities at all: it treats "
                           "every pixel as independent (expected for the Direct model).")
         return heat, (f"Hid each of {info.get('patches', 'several')} patches in turn and measured the "
@@ -1614,12 +1796,58 @@ def _autoregressive_explain(e: Entry, req: ExplainRequest):
         _clear_grads(e.model)
 
 
-def _norm_method(method: str | None) -> str:
-    s = (method or "").strip().lower().replace("-", "_").replace(" ", "_")
-    return {"gradcam": "grad_cam"}.get(s, s)
-
-
-def _xai_payload(method: str, heat: torch.Tensor, summary: str, scores: dict | None = None) -> dict:
+@app.post("/explain")
+def frontend_explain(req: ExplainRequest):
+    req.seed = _resolve_seed(req.seed)
+    req.seed_2 = _resolve_seed(req.seed_2)
+    e = _frontend_entry(req.model_id)
+    if e.kind == "diffusion":
+        allowed = {"cross_attention", "input_perturbation", "channel_ablation"}
+        if req.xai_method not in allowed:
+            raise HTTPException(501, f"'{req.xai_method}' is not available for the diffusion model "
+                                     f"(available: {sorted(allowed)}).")
+        with INFER_LOCK, torch.no_grad():
+            heat, summary, scores = _diffusion_explain(e, req)
+        return {
+            "xai_method": req.xai_method,
+            "heatmap_image": _heat_png(heat),
+            "summary": summary,
+            "scores": _zone_scores(heat) if scores is None else scores,
+        }
+    if e.kind == "autoregressive":
+        allowed = {"input_perturbation", "cross_attention"}
+        if req.xai_method not in allowed:
+            raise HTTPException(501, f"'{req.xai_method}' is not available for autoregressive "
+                                     f"models (available: {sorted(allowed)}).")
+        with INFER_LOCK, torch.no_grad():
+            _set_eval(e.model)
+            heat, summary = _autoregressive_explain(e, req)
+        return {
+            "xai_method": req.xai_method,
+            "heatmap_image": _heat_png(heat),
+            "summary": summary,
+            "scores": _zone_scores(heat),
+        }
+    supported = {"input_perturbation", "latent_traversal", "channel_ablation", "grad_cam",
+                 "self_attention"}
+    if req.xai_method not in supported:
+        raise HTTPException(
+            501, f"XAI method '{req.xai_method}' is not implemented on the backend yet "
+                 f"(available: {sorted(supported)})."
+        )
+    needs_generator = (req.xai_method == "latent_traversal" and not e.sample) or (
+        req.xai_method == "channel_ablation" and not (e.sample or e.name == "cyclegan"))
+    if needs_generator:
+        raise HTTPException(400, f"'{req.xai_method}' needs a generative model; "
+                                 f"{req.model_id} is an autoencoder.")
+    fn = {"input_perturbation": _perturbation_map,
+          "latent_traversal": _traversal_map,
+          "channel_ablation": _ablation_map,
+          "grad_cam": _gradcam_map,
+          "self_attention": _self_attention_map}[req.xai_method]
+    with INFER_LOCK, torch.no_grad():
+        _set_eval(e.model)
+        heat, summary = fn(e, req)
     return {
         "xai_method": method,
         "heatmap_image": _heat_png(heat),
