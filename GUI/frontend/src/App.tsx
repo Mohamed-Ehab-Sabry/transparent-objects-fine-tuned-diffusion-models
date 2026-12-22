@@ -7,12 +7,14 @@ import {
   Eye,
   Sliders,
   Play,
+  Pause,
   Server,
   Grid,
   CheckCircle2,
   AlertCircle,
   Bot,
 } from 'lucide-react';
+
 import {
   MODELS,
   CGAN_CLASSES,
@@ -33,12 +35,31 @@ interface ModelStatus {
   error: string | null;
 }
 
+interface TopDim {
+  dim: number;
+  impact: number;
+}
+
 interface ExplainResponse {
   xai_method: XaiMethodId;
   heatmap_image: string;
   summary: string;
   scores?: Record<string, number>;
+  frames?: string[];
+  frame_values?: number[];
+  latent_dim?: number;
+  latent_dim_total?: number;
+  base_value?: number;
+  top_dims?: TopDim[] | null;
 }
+
+function findNearestIdx(values: number[], target: number): number {
+  return values.reduce(
+    (best, v, i) => (Math.abs(v - target) < Math.abs(values[best] - target) ? i : best),
+    0
+  );
+}
+
 
 function randomSeed(): number {
   return Math.floor(Math.random() * 1_000_000);
@@ -108,6 +129,13 @@ export default function App() {
   const [heatmapOpacity, setHeatmapOpacity] = useState<number>(0.65);
   const [selectedToken, setSelectedToken] = useState<string>('glass');
   const [xaiLoading, setXaiLoading] = useState(false);
+  const [walkFrameIdx, setWalkFrameIdx] = useState<number>(0);
+  const [selectedLatentDim, setSelectedLatentDim] = useState<number | null>(null);
+  const [dimInput, setDimInput] = useState<string>('');
+  const [topWalkDims, setTopWalkDims] = useState<TopDim[]>([]);
+  const [walkPlaying, setWalkPlaying] = useState<boolean>(false);
+  const [showWalkHeatmap, setShowWalkHeatmap] = useState<boolean>(false);
+
 
   // Which models actually have weights on the server
   const [modelStatus, setModelStatus] = useState<Record<string, ModelStatus>>({});
@@ -167,10 +195,38 @@ export default function App() {
     setSelectedToken((prev) => (words.includes(prev) ? prev : words[0] ?? ''));
   }, [prompt]);
 
-  // Clear stale XAI overlay whenever generation inputs change
+    // Clear stale XAI overlay and walk frames whenever generation inputs change
   useEffect(() => {
     setXaiResult(null);
+    setTopWalkDims([]);
+    setWalkPlaying(false);
+    setWalkFrameIdx(0);
   }, [prompt, seed, seed2, alpha, selectedClass, uploadedImage]);
+
+  // Animate through latent dimension walk frames when playing
+  useEffect(() => {
+    if (
+      !walkPlaying ||
+      activeXai !== 'latent_dimension_walk' ||
+      !xaiResult?.frames?.length
+    ) {
+      return;
+    }
+    const total = xaiResult.frames.length;
+    const id = window.setInterval(() => {
+      setWalkFrameIdx((prev) => (prev + 1) % total);
+    }, 550);
+    return () => window.clearInterval(id);
+  }, [walkPlaying, activeXai, xaiResult]);
+
+  const resetWalkState = () => {
+    setSelectedLatentDim(null);
+    setDimInput('');
+    setTopWalkDims([]);
+    setWalkPlaying(false);
+    setWalkFrameIdx(0);
+    setShowWalkHeatmap(false);
+  };
 
   const handleFamilyChange = (fam: ModelFamily) => {
     setSelectedFamily(fam);
@@ -179,6 +235,7 @@ export default function App() {
     setActiveXai(first.supportedXai[0] ?? null);
     setOutputImages([]);
     setXaiResult(null);
+    resetWalkState();
     setErrorMsg(null);
   };
 
@@ -190,6 +247,7 @@ export default function App() {
     }
     setOutputImages([]);
     setXaiResult(null);
+    resetWalkState();
     setErrorMsg(null);
   };
 
@@ -206,7 +264,7 @@ export default function App() {
     setLoading(true);
     setErrorMsg(null);
     setXaiResult(null);
-
+    setWalkPlaying(false);
     const payload = {
       model_id: currentModel.id,
       prompt,
@@ -243,14 +301,18 @@ export default function App() {
   };
 
   // POST /explain -> XAI Technique Inference
+    // POST /explain -> XAI Technique Inference
   const handleRunXai = async (methodId: XaiMethodId, tokenOverride?: string) => {
     setActiveXai(methodId);
     setXaiLoading(true);
+    setWalkPlaying(false);
     setErrorMsg(null);
 
     const words = prompt.split(/\s+/).filter(Boolean);
-    const activeWord =
-      tokenOverride ?? (words.includes(selectedToken) ? selectedToken : words[0] ?? '');
+    const activeToken =
+      methodId === 'latent_dimension_walk'
+        ? tokenOverride ?? (selectedLatentDim !== null ? String(selectedLatentDim) : '')
+        : tokenOverride ?? (words.includes(selectedToken) ? selectedToken : words[0] ?? '');
 
     let gotResponse = false;
     try {
@@ -265,7 +327,7 @@ export default function App() {
           seed_2: seed2,
           alpha,
           target_class: selectedClass,
-          target_token: activeWord,
+          target_token: activeToken,
           input_image: uploadedImage,
         }),
       });
@@ -279,6 +341,15 @@ export default function App() {
 
       const data: ExplainResponse = await res.json();
       setXaiResult(data);
+
+      if (data.frames?.length) {
+        const startIdx =
+          data.frame_values && typeof data.base_value === 'number'
+            ? findNearestIdx(data.frame_values, data.base_value)
+            : Math.floor(data.frames.length / 2);
+        setWalkFrameIdx(startIdx);
+        if (data.top_dims?.length) setTopWalkDims(data.top_dims);
+      }
     } catch (err: any) {
       if (!gotResponse) setBackendOnline(false);
       setErrorMsg(err.message || 'Failed to run XAI endpoint');
@@ -286,6 +357,20 @@ export default function App() {
       setXaiLoading(false);
     }
   };
+
+  const handleWalkCustomDim = () => {
+    const trimmed = dimInput.trim();
+    if (!/^\d+$/.test(trimmed)) return;
+    const parsed = Number(trimmed);
+    const maxDim = xaiResult?.latent_dim_total;
+    if (maxDim !== undefined && parsed >= maxDim) {
+      setErrorMsg(`Dimension must be between 0 and ${maxDim - 1}.`);
+      return;
+    }
+    setSelectedLatentDim(parsed);
+    handleRunXai('latent_dimension_walk', String(parsed));
+  };
+
 
   // POST /compare -> Runs the 4 chosen models (1 per family)
   const handleRunComparison = async () => {
@@ -326,6 +411,11 @@ export default function App() {
       setLoading(false);
     }
   };
+  const isWalkView =
+  activeXai === 'latent_dimension_walk' && Boolean(xaiResult?.frames?.length);
+  const activeWalkFrame = isWalkView ? xaiResult!.frames![walkFrameIdx] : null;
+  const activeWalkValue = isWalkView ? xaiResult!.frame_values?.[walkFrameIdx] : undefined;
+
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col">
@@ -708,23 +798,38 @@ export default function App() {
           {/* RIGHT PANEL: VISUAL OUTPUT & XAI INSPECTOR (8 Cols) */}
           <section className="lg:col-span-8 space-y-6">
             {/* Output Viewer Card */}
+                        {/* Output Viewer Card */}
             <div className="bg-slate-900 border border-slate-800 rounded-xl p-5">
-              <div className="flex items-center justify-between mb-4">
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
                 <h2 className="text-sm font-semibold text-slate-200">Generated Visual Output</h2>
-                {xaiResult?.heatmap_image && (
-                  <div className="flex items-center gap-2 text-xs">
-                    <span className="text-slate-400">Heatmap Opacity:</span>
-                    <input
-                      type="range"
-                      min={0}
-                      max={1}
-                      step={0.05}
-                      value={heatmapOpacity}
-                      onChange={(e) => setHeatmapOpacity(Number(e.target.value))}
-                      className="w-24 accent-amber-400"
-                    />
-                  </div>
-                )}
+                <div className="flex items-center gap-3 text-xs">
+                  {isWalkView && xaiResult?.heatmap_image && (
+                    <button
+                      onClick={() => setShowWalkHeatmap((v) => !v)}
+                      className={`px-2.5 py-1 rounded-md border transition ${
+                        showWalkHeatmap
+                          ? 'bg-amber-500/15 border-amber-400 text-amber-300'
+                          : 'bg-slate-950 border-slate-700 text-slate-300 hover:border-slate-500'
+                      }`}
+                    >
+                      {showWalkHeatmap ? 'Hide Heatmap' : 'Overlay Heatmap'}
+                    </button>
+                  )}
+                  {xaiResult?.heatmap_image && (!isWalkView || showWalkHeatmap) && (
+                    <div className="flex items-center gap-2">
+                      <span className="text-slate-400">Heatmap Opacity:</span>
+                      <input
+                        type="range"
+                        min={0}
+                        max={1}
+                        step={0.05}
+                        value={heatmapOpacity}
+                        onChange={(e) => setHeatmapOpacity(Number(e.target.value))}
+                        className="w-24 accent-amber-400"
+                      />
+                    </div>
+                  )}
+                </div>
               </div>
 
               {outputImages.length === 0 ? (
@@ -737,7 +842,6 @@ export default function App() {
                       : 'grid-cols-2'
                   }`}
                 >
-                  {/* Before Image (for Autoencoders) */}
                   {currentModel.outputMode === 'before_after' && uploadedImage && (
                     <div className="space-y-1.5">
                       <span className="text-xs text-slate-400 block">Input Image</span>
@@ -749,30 +853,39 @@ export default function App() {
                     </div>
                   )}
 
-                  {/* Generated Image(s) + Optional XAI Overlay */}
                   {outputImages.map((imgSrc, idx) => (
                     <div key={idx} className="space-y-1.5">
                       <span className="text-xs text-slate-400 block">
-                        {currentModel.outputMode === 'dual_cogan'
-                          ? `Coupled Domain ${idx + 1}`
-                          : currentModel.outputMode === 'before_after'
-                            ? 'Model Output'
-                            : 'Generated Image'}
+                        {isWalkView && idx === 0
+                          ? `Walk · Dim ${xaiResult!.latent_dim} · zᵢ = ${
+                              activeWalkValue !== undefined
+                                ? activeWalkValue >= 0
+                                  ? `+${activeWalkValue.toFixed(2)}`
+                                  : activeWalkValue.toFixed(2)
+                                : walkFrameIdx
+                            }`
+                          : currentModel.outputMode === 'dual_cogan'
+                            ? `Coupled Domain ${idx + 1}`
+                            : currentModel.outputMode === 'before_after'
+                              ? 'Model Output'
+                              : 'Generated Image'}
                       </span>
                       <div className="relative rounded-xl overflow-hidden border border-slate-700 aspect-square bg-slate-950">
                         <img
-                          src={imgSrc}
+                          src={isWalkView && idx === 0 && activeWalkFrame ? activeWalkFrame : imgSrc}
                           alt="Generated"
                           className="w-full h-full object-cover"
                         />
-                        {xaiResult?.heatmap_image && idx === 0 && (
-                          <img
-                            src={xaiResult.heatmap_image}
-                            alt="XAI Overlay"
-                            style={{ opacity: heatmapOpacity }}
-                            className="absolute inset-0 w-full h-full object-cover pointer-events-none transition-opacity"
-                          />
-                        )}
+                        {xaiResult?.heatmap_image &&
+                          idx === 0 &&
+                          (!isWalkView || showWalkHeatmap) && (
+                            <img
+                              src={xaiResult.heatmap_image}
+                              alt="XAI Overlay"
+                              style={{ opacity: heatmapOpacity }}
+                              className="absolute inset-0 w-full h-full object-cover pointer-events-none transition-opacity"
+                            />
+                          )}
                       </div>
                     </div>
                   ))}
@@ -859,6 +972,163 @@ export default function App() {
                           </div>
                         </div>
                       )}
+                                            {activeXai === 'latent_dimension_walk' && (
+                        <div className="space-y-3">
+                          {/* Dimension Selector */}
+                          <div className="flex flex-wrap items-center gap-2">
+                            <button
+                              onClick={() => {
+                                setSelectedLatentDim(null);
+                                setDimInput('');
+                                handleRunXai('latent_dimension_walk', '');
+                              }}
+                              disabled={outputImages.length === 0 || xaiLoading}
+                              className={`px-2.5 py-1 rounded border font-medium disabled:opacity-40 ${
+                                selectedLatentDim === null
+                                  ? 'bg-amber-400 text-slate-950 border-amber-300 font-bold'
+                                  : 'bg-slate-900 border-slate-700 text-slate-200 hover:border-slate-500'
+                              }`}
+                            >
+                              Auto (Most Influential)
+                            </button>
+
+                            <div className="flex items-center gap-1.5">
+                              <input
+                                type="number"
+                                min={0}
+                                max={
+                                  xaiResult?.latent_dim_total !== undefined
+                                    ? xaiResult.latent_dim_total - 1
+                                    : undefined
+                                }
+                                value={dimInput}
+                                onChange={(e) => setDimInput(e.target.value)}
+                                placeholder={
+                                  xaiResult?.latent_dim_total
+                                    ? `0–${xaiResult.latent_dim_total - 1}`
+                                    : 'Dim #'
+                                }
+                                className="w-20 bg-slate-900 border border-slate-700 rounded px-2 py-1 font-mono text-slate-100 focus:outline-none focus:border-amber-400"
+                              />
+                              <button
+                                onClick={handleWalkCustomDim}
+                                disabled={
+                                  outputImages.length === 0 ||
+                                  xaiLoading ||
+                                  !dimInput.trim()
+                                }
+                                className="px-2.5 py-1 rounded border border-slate-700 bg-slate-800 hover:bg-slate-700 text-slate-200 disabled:opacity-40"
+                              >
+                                Walk Dim
+                              </button>
+                            </div>
+                          </div>
+
+                          {/* Top Influential Dimension Chips */}
+                          {topWalkDims.length > 0 && (
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="text-slate-400 mr-1">Top dims:</span>
+                              {topWalkDims.map(({ dim }) => (
+                                <button
+                                  key={dim}
+                                  onClick={() => {
+                                    setSelectedLatentDim(dim);
+                                    setDimInput(String(dim));
+                                    handleRunXai('latent_dimension_walk', String(dim));
+                                  }}
+                                  disabled={outputImages.length === 0 || xaiLoading}
+                                  className={`px-2 py-0.5 rounded border font-mono disabled:opacity-40 ${
+                                    xaiResult?.latent_dim === dim
+                                      ? 'bg-amber-400 text-slate-950 border-amber-300 font-bold'
+                                      : 'bg-slate-900 border-slate-700 text-slate-200 hover:border-slate-500'
+                                  }`}
+                                >
+                                  d{dim}
+                                </button>
+                              ))}
+                            </div>
+                          )}
+
+                          {/* Slider + Play/Pause + Filmstrip */}
+                          {isWalkView && xaiResult?.frames && (
+                            <div className="space-y-2.5 pt-2 border-t border-slate-800">
+                              <div className="flex items-center gap-3">
+                                <button
+                                  onClick={() => setWalkPlaying((p) => !p)}
+                                  className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 flex items-center gap-1 text-slate-200 shrink-0"
+                                >
+                                  {walkPlaying ? (
+                                    <>
+                                      <Pause className="w-3.5 h-3.5 text-amber-400" /> Pause
+                                    </>
+                                  ) : (
+                                    <>
+                                      <Play className="w-3.5 h-3.5 text-amber-400 fill-current" /> Play
+                                    </>
+                                  )}
+                                </button>
+                                <input
+                                  type="range"
+                                  min={0}
+                                  max={xaiResult.frames.length - 1}
+                                  step={1}
+                                  value={walkFrameIdx}
+                                  onChange={(e) => {
+                                    setWalkPlaying(false);
+                                    setWalkFrameIdx(Number(e.target.value));
+                                  }}
+                                  className="flex-1 accent-amber-400"
+                                />
+                                <span className="font-mono text-amber-300 w-20 text-right shrink-0">
+                                  zᵢ ={' '}
+                                  {activeWalkValue !== undefined
+                                    ? activeWalkValue >= 0
+                                      ? `+${activeWalkValue.toFixed(1)}`
+                                      : activeWalkValue.toFixed(1)
+                                    : walkFrameIdx}
+                                </span>
+                              </div>
+
+                              <div className="grid grid-cols-7 gap-1.5">
+                                {xaiResult.frames.map((frame, i) => {
+                                  const v = xaiResult.frame_values?.[i];
+                                  const isCurrent = i === walkFrameIdx;
+                                  return (
+                                    <button
+                                      key={i}
+                                      onClick={() => {
+                                        setWalkPlaying(false);
+                                        setWalkFrameIdx(i);
+                                      }}
+                                      className={`rounded-lg overflow-hidden border transition flex flex-col bg-slate-900 ${
+                                        isCurrent
+                                          ? 'border-amber-400 ring-1 ring-amber-400'
+                                          : 'border-slate-800 hover:border-slate-600'
+                                      }`}
+                                    >
+                                      <img
+                                        src={frame}
+                                        alt={`Frame ${i}`}
+                                        className="w-full aspect-square object-cover"
+                                      />
+                                      <span
+                                        className={`text-[10px] font-mono py-0.5 text-center ${
+                                          isCurrent
+                                            ? 'bg-amber-400 text-slate-950 font-bold'
+                                            : 'text-slate-400'
+                                        }`}
+                                      >
+                                        {v !== undefined ? (v > 0 ? `+${v}` : v) : i}
+                                      </span>
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      )}
+
 
                       {xaiLoading && (
                         <div className="pt-2 border-t border-slate-800 text-amber-300 animate-pulse">
