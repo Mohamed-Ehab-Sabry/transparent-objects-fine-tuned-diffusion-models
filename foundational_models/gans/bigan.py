@@ -1,11 +1,24 @@
 import os
+from contextlib import contextmanager
+
 import torch
 import torch.nn as nn
-import matplotlib.pyplot as plt
-from torchvision.utils import make_grid
-from tqdm.auto import tqdm
 
 from .conditional_gan import SelfAttention
+
+
+@contextmanager
+def _eval_mode(*modules):
+    """Temporarily switch modules to eval mode, then restore each one's previous mode."""
+    modes = [m.training for m in modules]
+    for m in modules:
+        m.eval()
+    try:
+        yield
+    finally:
+        for m, mode in zip(modules, modes):
+            m.train(mode)
+
 
 class BiGANEncoder(nn.Module):
     """Encodes input image x (3x128x128) into latent vector z = E(x)."""
@@ -197,27 +210,28 @@ class BiGAN(nn.Module):
         z_prior = torch.randn(batch_size, self.latent_dim, device=self.device)
 
         # 1. Update Discriminator D: maximize log D(x, E(x)) + log(1 - D(G(z), z))
-        self.opt_D.zero_grad()
-        with torch.no_grad():
-            z_enc = self.E(real_x)
-            fake_x = self.G(z_prior)
+        # One E / G pass serves both updates: neither changes during the D step
+        z_enc = self.E(real_x)
+        fake_x = self.G(z_prior)
 
-        d_real = self.D(real_x, z_enc)
-        d_fake = self.D(fake_x, z_prior)
+        self.opt_D.zero_grad(set_to_none=True)
+        d_real = self.D(real_x, z_enc.detach())
+        d_fake = self.D(fake_x.detach(), z_prior)
         loss_D = self.criterion(d_real, real_targets_d) + self.criterion(d_fake, fake_targets)
         loss_D.backward()
         self.opt_D.step()
 
         # 2. Update Generator G and Encoder E simultaneously
-        self.opt_GE.zero_grad()
-        z_enc = self.E(real_x)
-        fake_x = self.G(z_prior)
-
-        d_real = self.D(real_x, z_enc)
-        d_fake = self.D(fake_x, z_prior)
-        loss_GE = self.criterion(d_real, fake_targets) + self.criterion(d_fake, real_targets_g)
-        loss_GE.backward()
-        self.opt_GE.step()
+        self.opt_GE.zero_grad(set_to_none=True)
+        self.D.requires_grad_(False)          # no gradients needed for D's weights here
+        try:
+            d_real = self.D(real_x, z_enc)
+            d_fake = self.D(fake_x, z_prior)
+            loss_GE = self.criterion(d_real, fake_targets) + self.criterion(d_fake, real_targets_g)
+            loss_GE.backward()
+            self.opt_GE.step()
+        finally:
+            self.D.requires_grad_(True)
 
         return {"loss_D": loss_D.item(), "loss_GE": loss_GE.item()}
 
@@ -230,6 +244,10 @@ class BiGAN(nn.Module):
         ckpt_interval: int = 10,
         samples: int = 5,
     ):
+        import matplotlib.pyplot as plt
+        from torchvision.utils import make_grid
+        from tqdm.auto import tqdm
+
         img_dir = os.path.join(save_dir, "images")
         ckpt_dir = os.path.join(save_dir, "checkpoints")
         os.makedirs(img_dir, exist_ok=True)
@@ -293,20 +311,19 @@ class BiGAN(nn.Module):
 
     @torch.no_grad()
     def encode(self, x: torch.Tensor) -> torch.Tensor:
-        self.E.eval()
-        return self.E(x.to(self.device))
+        with _eval_mode(self.E):
+            return self.E(x.to(self.device))
 
     @torch.no_grad()
     def reconstruct(self, x: torch.Tensor) -> torch.Tensor:
-        self.E.eval()
-        self.G.eval()
-        return self.G(self.E(x.to(self.device)))
+        with _eval_mode(self.E, self.G):
+            return self.G(self.E(x.to(self.device)))
 
     @torch.no_grad()
     def generate(self, num_samples: int = 16, z: torch.Tensor | None = None) -> torch.Tensor:
-        self.G.eval()
         if z is None:
             z = torch.randn(num_samples, self.latent_dim, device=self.device)
         else:
             z = z.to(self.device)
-        return self.G(z)
+        with _eval_mode(self.G):
+            return self.G(z)

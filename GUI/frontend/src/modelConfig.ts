@@ -14,10 +14,10 @@ export type OutputMode = 'single' | 'before_after' | 'dual_cogan';
 
 export type XaiMethodId =
   | 'daam'                  // Diffusion
-  | 'cross_attention'       // FVSBN & Vanilla Autoencoder
+  | 'cross_attention'       // FVSBN
   | 'self_attention'        // Vanilla GAN, cGAN, BiGAN, Latent Walk GAN & Stacked AE
   | 'integrated_gradients'  // NADE
-  | 'grad_cam'              // VAE
+  | 'grad_cam'              // VAE & Vanilla Autoencoder (saliency)
   | 'latent_dimension_walk'; // VAE
 
 export interface ModelSpec {
@@ -44,7 +44,7 @@ export const XAI_METHODS: Record<
   },
   cross_attention: {
     name: 'Cross-Attention Maps',
-    badge: 'FVSBN & Vanilla AE',
+    badge: 'FVSBN',
     description:
       'Visualizes learned cross-attention weights linking input/conditioning features to generated spatial regions.',
   },
@@ -62,7 +62,7 @@ export const XAI_METHODS: Record<
   },
   grad_cam: {
     name: 'Grad-CAM',
-    badge: 'VAE',
+    badge: 'VAE & Vanilla AE',
     description:
       'Highlights spatial regions—such as edges, specular reflections, and transparency cues—that most activate internal layers.',
   },
@@ -150,7 +150,7 @@ export const MODELS: ModelSpec[] = [
     inputMode: 'image_to_image',
     outputMode: 'before_after',
     description: 'Compresses an input image into a bottleneck representation and reconstructs it.',
-    supportedXai: ['cross_attention'],
+    supportedXai: ['grad_cam'],
   },
   {
     id: 'denoising_ae',

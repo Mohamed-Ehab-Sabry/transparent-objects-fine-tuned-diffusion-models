@@ -6,6 +6,8 @@ Explainability for autoregressive image models (Direct, FVSBN, NADE).
                                              pixel  (|d output_t / d input|, averaged)
     likelihood_occlusion_map(model, image)   hide one patch at a time and measure how much the
                                              image's negative log-likelihood changes
+    integrated_gradients_map(model, image)   Integrated Gradients of the image's negative log-likelihood
+                                             along the straight path from a grey baseline to the image
 
 Supported model interfaces (detected automatically):
     forward(x) -> logits / probabilities [B, D]          e.g. FVSBN                 (Bernoulli)
@@ -157,3 +159,33 @@ def likelihood_occlusion_map(model, image: torch.Tensor, grid: int = 8, fill: fl
     delta = (nll - base).abs().view(1, 1, rows, cols)
     heat = F.interpolate(delta, size=(H, W), mode="bilinear", align_corners=False)[0, 0]
     return heat.detach().cpu(), {"patches": rows * cols, "base_nll": float(base)}
+
+
+def integrated_gradients_map(model, image: torch.Tensor, baseline: float = 0.5, steps: int = 64,
+                             chunk: int = 16, likelihood: str = "auto"):
+    """Integrated Gradients of NLL(image), summed as |IG| over channels -> heat[H, W].
+    `image` is [1, C, H, W] in the layout the model was trained on. info["relative_error"] is the
+    completeness error: how far sum(IG) is from NLL(image) - NLL(baseline)."""
+    _, C, H, W = image.shape
+    fwd = _make_forward(model, (C, H, W), image.device)
+    x = image.detach().reshape(1, -1)
+    base = torch.full_like(x, baseline)
+    delta = x - base
+
+    def nll(flat):
+        out, extra = fwd(flat)
+        return _nll(out, extra, flat, likelihood)
+
+    alphas = (torch.arange(steps, device=x.device, dtype=x.dtype) + 0.5) / steps    # midpoint rule
+    total = torch.zeros_like(x)
+    with torch.enable_grad():
+        for a in alphas.split(chunk):
+            point = (base + a.unsqueeze(1) * delta).requires_grad_(True)
+            total += torch.autograd.grad(nll(point).sum(), point)[0].sum(dim=0, keepdim=True)
+    ig = delta * total / steps
+
+    with torch.no_grad():
+        change = float(nll(x) - nll(base))
+    error = abs(float(ig.sum()) - change) / max(abs(change), 1e-8)
+    heat = ig.abs().view(C, H, W).sum(dim=0)
+    return heat.detach().cpu(), {"steps": steps, "relative_error": error}

@@ -91,24 +91,33 @@ class cGAN(nn.Module):
         ones = torch.ones(b, 1, device=self.device)
         zeros = torch.zeros(b, 1, device=self.device)
 
-        self.opt_D.zero_grad()
-        with torch.no_grad():
-            fake_x = self.G(noise, labels)
+        # One generator pass serves both updates: G does not change during the D step
+        fake_x = self.G(noise, labels)
+
+        self.opt_D.zero_grad(set_to_none=True)
         loss_D = (self.criterion(self.D(real_x, labels), ones * 0.9)
-                  + self.criterion(self.D(fake_x, labels), zeros))
+                  + self.criterion(self.D(fake_x.detach(), labels), zeros))
         loss_D.backward()
         self.opt_D.step()
 
-        self.opt_G.zero_grad()
-        loss_G = self.criterion(self.D(self.G(noise, labels), labels), ones)
-        loss_G.backward()
-        self.opt_G.step()
+        self.opt_G.zero_grad(set_to_none=True)
+        self.D.requires_grad_(False)          # no gradients needed for D's weights here
+        try:
+            loss_G = self.criterion(self.D(fake_x, labels), ones)
+            loss_G.backward()
+            self.opt_G.step()
+        finally:
+            self.D.requires_grad_(True)
         return {"loss_D": loss_D.item(), "loss_G": loss_G.item()}
 
     @torch.no_grad()
     def generate(self, labels, noise=None):
-        self.G.eval()
         labels = labels.to(self.device)
         if noise is None:
             noise = torch.randn(labels.size(0), self.latent_dim, device=self.device)
-        return self.G(noise.to(self.device), labels)
+        was_training = self.G.training
+        self.G.eval()
+        try:
+            return self.G(noise.to(self.device), labels)
+        finally:
+            self.G.train(was_training)

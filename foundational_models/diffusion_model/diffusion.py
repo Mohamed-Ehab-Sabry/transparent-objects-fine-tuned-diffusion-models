@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import math
 import re
+from collections import OrderedDict
 from pathlib import Path
 
 import numpy as np
@@ -30,6 +31,7 @@ from PIL import Image
 
 BASE_MODEL_ID = "stable-diffusion-v1-5/stable-diffusion-v1-5"
 TRIGGER = "ai442_glass"          # trigger word used during LoRA fine-tuning
+ATTN_CACHE_SIZE = 8              # recorded cross-attention runs kept in memory (about 1 MB each)
 
 
 # --------------------------------------------------------------------------- #
@@ -127,7 +129,7 @@ class FineTunedDiffusion:
         base_model_id: str = BASE_MODEL_ID,
         trigger: str = TRIGGER,
         device: str | None = None,
-        steps: int = 25,
+        steps: int = 20,
         guidance_scale: float = 7.5,
         resolution: int = 512,
         offload: bool = False,
@@ -155,11 +157,17 @@ class FineTunedDiffusion:
         pipe.unet = PeftModel.from_pretrained(pipe.unet, self.lora_path).merge_and_unload()
         pipe.scheduler = DPMSolverMultistepScheduler.from_config(pipe.scheduler.config)
         pipe.set_progress_bar_config(disable=True)
+        pipe.vae.enable_slicing()                        # decode a batch one image at a time: less VRAM
+        if self.on_cuda:
+            # Convolutions run about 15% faster in this memory layout
+            pipe.unet.to(memory_format=torch.channels_last)
+            pipe.vae.to(memory_format=torch.channels_last)
         if offload and self.on_cuda:
             pipe.enable_model_cpu_offload()
         else:
             pipe.to(self.device)
         self.pipe = pipe
+        self._attn_cache: OrderedDict[tuple, tuple[Image.Image, _AttnStore]] = OrderedDict()
 
     # ----------------------------- helpers ---------------------------------- #
     def full_prompt(self, prompt: str) -> str:
@@ -192,7 +200,10 @@ class FineTunedDiffusion:
     @torch.no_grad()
     def generate(self, prompt: str, seed: int = 42, num_images: int = 1,
                  steps: int | None = None, guidance_scale: float | None = None) -> list[Image.Image]:
-        """Text -> images. Image i uses seed + i, so results are reproducible."""
+        """Text -> images. Image i uses seed + i, so results are reproducible.
+        A single image also records its attention (about 3% slower), so DAAM for it is then instant."""
+        if num_images == 1:
+            return [self._record_attention(prompt, seed, steps, guidance_scale)[0]]
         return self._call([prompt] * num_images, seed, steps, guidance_scale)
 
     # ----------------------------- XAI: cross-attention --------------------- #
@@ -208,14 +219,15 @@ class FineTunedDiffusion:
                 return list(range(i, i + len(wid)))
         return []
 
-    @torch.no_grad()
-    def cross_attention_map(self, prompt: str, word: str, seed: int = 42,
-                            steps: int | None = None, guidance_scale: float | None = None,
-                            map_size: int = 32) -> tuple[Image.Image, torch.Tensor]:
-        """Where in the image does the model 'look' for `word`? Returns (image, heat[map, map])."""
-        idx = self.token_span(prompt, word)
-        if not idx:
-            raise ValueError(f"The word '{word}' was not found in the prompt.")
+    def _record_attention(self, prompt: str, seed: int, steps: int | None,
+                          guidance_scale: float | None) -> tuple[Image.Image, _AttnStore]:
+        """Generate once while recording the attention of every token; recent runs are cached."""
+        steps = steps or self.steps
+        guidance_scale = self.guidance_scale if guidance_scale is None else guidance_scale
+        key = (self.full_prompt(prompt), int(seed), steps, float(guidance_scale))
+        if key in self._attn_cache:
+            self._attn_cache.move_to_end(key)
+            return self._attn_cache[key]
 
         store = _AttnStore()
         unet = self.pipe.unet
@@ -228,6 +240,23 @@ class FineTunedDiffusion:
             image = self._call([prompt], seed, steps, guidance_scale)[0]
         finally:
             unet.set_attn_processor(dict(original))      # pass a copy: some diffusers versions consume the dict
+
+        self._attn_cache[key] = (image, store)
+        if len(self._attn_cache) > ATTN_CACHE_SIZE:
+            self._attn_cache.popitem(last=False)         # drop the least recently used run
+        return image, store
+
+    @torch.no_grad()
+    def cross_attention_map(self, prompt: str, word: str, seed: int = 42,
+                            steps: int | None = None, guidance_scale: float | None = None,
+                            map_size: int = 32) -> tuple[Image.Image, torch.Tensor]:
+        """Where in the image does the model 'look' for `word`? Returns (image, heat[map, map]).
+        Reuses the run of generate() or of an earlier word when prompt, seed and settings match."""
+        idx = self.token_span(prompt, word)
+        if not idx:
+            raise ValueError(f"The word '{word}' was not found in the prompt.")
+
+        image, store = self._record_attention(prompt, seed, steps, guidance_scale)
         return image, store.token_map(idx, map_size)
 
     # ----------------------------- XAI: prompt occlusion -------------------- #
