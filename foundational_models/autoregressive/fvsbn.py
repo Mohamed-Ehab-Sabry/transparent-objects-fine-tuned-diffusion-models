@@ -43,7 +43,8 @@ class FVSBN(nn.Module):
             self.context_pos = nn.Parameter(0.02 * torch.randn(1, self.flat_dim, attn_dim, device=self.device))
             self.cross_attn = CrossAttention1d(attn_dim, attn_dim).to(self.device)
             self.attn_to_logits = nn.Linear(attn_dim, 1).to(self.device)
-
+            
+        self.to(self.device)
         self.opt = torch.optim.Adam(self.parameters(), lr=lr)
 
     def _causal_mask(self, num_positions: int) -> torch.Tensor:
