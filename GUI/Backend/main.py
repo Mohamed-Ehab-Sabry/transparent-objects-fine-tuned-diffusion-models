@@ -85,11 +85,11 @@ NUM_CLASSES = len(CLASS_NAMES)
 
 # Checkpoints: CKPT_DIR/<file>, or override one with env var CKPT_<NAME> (e.g. CKPT_BIGAN=/path/x.pt)
 CKPT_DIR = Path(os.getenv(
-    "CKPT_DIR", r"D:\gans\transparent-objects-fine-tuned-diffusion-models\weights"
+    "CKPT_DIR", r"../../Weights"
 ))
 SAVE_DIR = Path(os.getenv(
     "SAVE_DIR",
-    r"D:\gans\transparent-objects-fine-tuned-diffusion-models\generated_images",
+    r"../../generated_images",
 ))
 
 # Serialises inference: the models are shared and several of them flip train/eval mode.
@@ -1288,31 +1288,58 @@ def _self_attention_map(e: Entry, req: ExplainRequest):
     return heat, f"Self-attention ({side}x{side}): bright regions receive the most attention."
 
 
-def _latent_dimension_walk_map(e: Entry, req: ExplainRequest):
+def _latent_dimension_walk_map(e: Entry, req: ExplainRequest) -> dict[str, Any]:
     if not e.sample:
         raise HTTPException(400, "latent_dimension_walk needs a generative model.")
     z = _frontend_latent(e, req)
+    num_dims = int(z.size(1))
 
-    def run(zs):
+    def run(zs: torch.Tensor) -> torch.Tensor:
         return _raw_sample(e, zs, _frontend_labels(e, req, zs.size(0)))
 
     token = (req.target_token or "").strip()
-    if token.isdigit() and int(token) < z.size(1):
+    top_dims: list[dict[str, float | int]] | None = None
+    if token.isascii() and token.isdigit() and int(token) < num_dims:
         dim = int(token)
     else:                                    # pick the most influential dimension
         scores = []
-        for dims in torch.arange(z.size(1)).split(16):
+        for dims in torch.arange(num_dims).split(16):
             low = z.repeat(len(dims), 1)
             high = low.clone()
             rows = torch.arange(len(dims))
             low[rows, dims], high[rows, dims] = -3.0, 3.0
             scores.append((run(high) - run(low)).abs().mean(dim=(1, 2, 3)))
-        dim = int(torch.cat(scores).argmax())
+        all_scores = torch.cat(scores)
+        dim = int(all_scores.argmax())
+        vals, idxs = torch.topk(all_scores, min(5, num_dims))
+        top_dims = [
+            {"dim": int(i), "impact": round(float(v), 4)}
+            for i, v in zip(idxs.tolist(), vals.tolist())
+        ]
 
-    zs = z.repeat(7, 1)
-    zs[:, dim] = torch.linspace(-3, 3, 7)
-    heat = run(zs).std(dim=0).mean(dim=0)
-    return heat, f"Walked latent dimension {dim} from -3 to +3: bright pixels change the most."
+    values = torch.linspace(-3.0, 3.0, 7)
+    zs = z.repeat(len(values), 1)
+    zs[:, dim] = values
+    outs = run(zs)
+    heat = outs.std(dim=0).mean(dim=0)
+    frames = [_data_url(_to_pil(t, e.value_range)) for t in outs]
+    frame_values = [round(float(v), 2) for v in values.tolist()]
+    base_val = round(float(z[0, dim].item()), 4)
+
+    return {
+        "heat": heat,
+        "summary": (
+            f"Walked latent dimension {dim} (of {num_dims}) from -3 to +3 "
+            f"(base value {base_val:+.2f}): scrub the slider or click a frame; "
+            "bright heatmap regions change the most."
+        ),
+        "frames": frames,
+        "frame_values": frame_values,
+        "latent_dim": dim,
+        "latent_dim_total": num_dims,
+        "base_value": base_val,
+        "top_dims": top_dims,
+    }
 
 # Likelihood each autoregressive model was trained with (used by the occlusion method)
 _AR_LIKELIHOOD = {"ar_direct": "bernoulli_logits", "ar_fvsbn": "bernoulli_logits", "ar_nade": "gaussian"}
@@ -1401,13 +1428,26 @@ def frontend_explain(req: ExplainRequest):
 
     with INFER_LOCK, torch.no_grad():
         _set_eval(e.model)
-        heat, summary = methods[req.xai_method](e, req)
+        result = methods[req.xai_method](e, req)
+
+    if isinstance(result, dict):
+        heat = result.pop("heat")
+        return {
+            "xai_method": req.xai_method,
+            "heatmap_image": _heat_png(heat),
+            "scores": _zone_scores(heat),
+            **result,
+        }
+
+    heat, summary = result
     return {
         "xai_method": req.xai_method,
         "heatmap_image": _heat_png(heat),
         "summary": summary,
         "scores": _zone_scores(heat),
     }
+
+
 # --------------------------------------------------------------------------- #
 # Gemini agent:  POST /agent/run  (Server-Sent Events)   GET /agent/status
 # The agent logic lives in agent.py; here we only give it tools and stream its steps.
