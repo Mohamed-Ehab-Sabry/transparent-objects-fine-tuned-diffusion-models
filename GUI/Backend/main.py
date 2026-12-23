@@ -200,9 +200,8 @@ VANILLA_AE_SHAPE = (1, 128, 128)  # vanilla AE checkpoint: 16384 -> 256 -> 128 -
 VANILLA_AE_HIDDEN = (256, 128)
 VANILLA_AE_LATENT = 32
 AR_DIRECT_SHAPE = (1, 128, 128)
-AR_FVSBN_SHAPE = (1, 16, 16)
+AR_FVSBN_SIZE = 32                # only shown in /models: the real size comes from the checkpoint
 NADE_SHAPE = (3, 16, 16)
-AR_SHAPES = {"ar_direct": AR_DIRECT_SHAPE, "ar_fvsbn": AR_FVSBN_SHAPE, "ar_nade": NADE_SHAPE}
 
 
 def _state_dict(ckpt: Any) -> dict:
@@ -213,23 +212,22 @@ def _state_dict(ckpt: Any) -> dict:
     return ckpt
 
 
-def _load_vanilla_ae(model: nn.Module, ckpt: Any) -> None:
-    """The checkpoint predates the decoder's head/tail split: rename its keys."""
+def _load_vanilla_ae(path: Path):
+    """Build the vanilla AE with or without decoder cross-attention, whichever the checkpoint has."""
+    # Older checkpoints predate the decoder's head/tail split: rename their keys
     rename = {"D.net.0.": "D.head.0.", "D.net.2.": "D.tail.0.", "D.net.4.": "D.tail.2."}
-    fixed = {}
-    for k, v in _state_dict(ckpt).items():
+    state = {}
+    for k, v in _state_dict(_read_checkpoint(path)).items():
         for old, new in rename.items():
             if k.startswith(old):
                 k = new + k[len(old):]
                 break
-        fixed[k] = v
-    model.load_state_dict(fixed)    # strict: fails if anything still doesn't match
-
-
-def _build_vanilla_ae():
-    return Autoencoder(input_shape=VANILLA_AE_SHAPE, latent_dim=VANILLA_AE_LATENT,
-                       hidden_dims=VANILLA_AE_HIDDEN, output_activation="sigmoid",
-                       use_cross_attn=False, device=DEVICE_STR)
+        state[k] = v
+    model = Autoencoder(input_shape=VANILLA_AE_SHAPE, latent_dim=VANILLA_AE_LATENT,
+                        hidden_dims=VANILLA_AE_HIDDEN, output_activation="sigmoid",
+                        use_cross_attn="D.cross_attn.gamma" in state, device=DEVICE_STR)
+    model.load_state_dict(state)    # strict: fails if anything still doesn't match
+    return model
 
 
 def _build_vae():
@@ -241,9 +239,14 @@ def _build_ar_direct():
 
 
 def _load_fvsbn(path: Path):
-    """Build FVSBN with or without cross-attention, whichever the checkpoint was trained with."""
-    state = _state_dict(_read_checkpoint(path))
-    model = FVSBN(input_shape=AR_FVSBN_SHAPE, use_cross_attn="query_embed" in state, device=AR_DEVICE.type)
+    """Build FVSBN the way the checkpoint was trained: image size, cross-attention and its size."""
+    ckpt = _read_checkpoint(path)
+    state = _state_dict(ckpt)
+    queries = state.get("query_embed")                     # [pixels, attn_dim], only with cross-attention
+    options = {} if queries is None else {"attn_dim": queries.size(1)}
+    side = math.isqrt(state["bias"].numel())               # used when the file does not store the image size
+    model = FVSBN(input_shape=tuple(ckpt.get("input_shape", (1, side, side))),
+                  use_cross_attn=queries is not None, device=AR_DEVICE.type, **options)
     model.load_state_dict(state)
     return model
 
@@ -453,15 +456,15 @@ REGISTRY: dict[str, Entry] = {e.name: e for e in [
           img_size=FLAT_AE_SIZE, reconstruct=_recon_default),
     Entry("stacked_ae", "autoencoder", _build_stacked_ae, "stacked_autoencoder.pt", TANH,
           reconstruct=_recon_default),
-    Entry("vanilla_ae", "autoencoder", _build_vanilla_ae, "vanilla_ae.pt", UNIT,
+    Entry("vanilla_ae", "autoencoder", _no_build, "vanilla_ae.pt", UNIT,
           img_size=VANILLA_AE_SHAPE[1], channels=VANILLA_AE_SHAPE[0], reconstruct=_recon_default,
-          load=_load_vanilla_ae),
+          custom_load=_load_vanilla_ae),
     Entry("vae", "autoencoder", _build_vae, "vae.pt", UNIT, latent_dim=VAE_LATENT,
           img_size=VAE_SHAPE[1], sample=_sample_vae),
     Entry("ar_direct", "autoregressive", _build_ar_direct, "ar_direct.pt", UNIT,
           img_size=AR_DIRECT_SHAPE[1], sample=_sample_ar),
     Entry("ar_fvsbn", "autoregressive", _no_build, "ar_fvsbn.pt", UNIT,
-          img_size=AR_FVSBN_SHAPE[1], sample=_sample_ar, custom_load=_load_fvsbn),
+          img_size=AR_FVSBN_SIZE, sample=_sample_ar, custom_load=_load_fvsbn),
     Entry("ar_nade", "autoregressive", _build_nade, "ar_nade.pt", UNIT,
           img_size=NADE_SHAPE[1], sample=_sample_nade),
 ]}
@@ -1191,10 +1194,8 @@ def _self_attention_map(e: Entry, req: ExplainRequest):
     return heat, f"{where} self-attention ({side}x{side}): bright regions receive the most attention."
 
 
-def _attention_effect_map(layer: nn.Module, run: Callable, img: torch.Tensor, received: torch.Tensor):
-    """How much each pixel changes when the generator's self-attention is switched off.
-    The raw attention says little here: the vanilla and latent-walk GANs put most of it on one or two
-    cells, while the cGAN and BiGAN often spread it almost evenly."""
+def _change_without_attention(layer: nn.Module, run: Callable, img: torch.Tensor) -> torch.Tensor:
+    """How much each pixel changes when an attention layer is switched off (its gamma set to 0)."""
     gamma = layer.gamma.detach().clone()
     try:
         layer.gamma.data.zero_()
@@ -1202,7 +1203,14 @@ def _attention_effect_map(layer: nn.Module, run: Callable, img: torch.Tensor, re
     finally:
         layer.gamma.data.copy_(gamma)
     heat = (img - without).abs().mean(dim=1, keepdim=True)
-    heat = F.avg_pool2d(heat, 5, stride=1, padding=2, count_include_pad=False)[0, 0]    # upsampling grid
+    return F.avg_pool2d(heat, 5, stride=1, padding=2, count_include_pad=False)[0, 0]    # hides the upsampling grid
+
+
+def _attention_effect_map(layer: nn.Module, run: Callable, img: torch.Tensor, received: torch.Tensor):
+    """Where the generator's self-attention changes the image.
+    The raw attention says little here: the vanilla and latent-walk GANs put most of it on one or two
+    cells, while the cGAN and BiGAN often spread it almost evenly."""
+    heat = _change_without_attention(layer, run, img)
     summary = ("Self-attention effect: bright regions are where the generator's attention changes the image "
                "the most (compared with attention switched off).")
     side, top, share = math.isqrt(received.numel()), int(received.argmax()), float(received.max())
@@ -1267,11 +1275,30 @@ def _latent_dimension_walk_map(e: Entry, req: ExplainRequest) -> dict[str, Any]:
 
 
 def _cross_attention_map(e: Entry, req: ExplainRequest):
-    """No loaded image model has a spatial cross-attention layer, so say why instead of guessing."""
-    if e.name == "vanilla_ae":
-        raise HTTPException(501, "The loaded vanilla_ae checkpoint was trained without cross-attention, so "
-                                 "it has no attention map. Use grad_cam (saliency) for this model.")
-    raise HTTPException(501, f"{e.name} has no cross-attention layer.")
+    """Vanilla AE: the decoder attends to tokens of the latent code, not to image regions. The bars show
+    that attention; the heat map shows where it changes the reconstruction."""
+    layer = getattr(getattr(e.model, "D", None), "cross_attn", None)
+    if layer is None:
+        raise HTTPException(501, f"The loaded {e.name} model has no cross-attention layer.")
+    if abs(float(layer.gamma.detach())) < 1e-6:
+        raise HTTPException(501, f"{e.name}: cross-attention was not trained (gamma = 0).")
+    x = _decode_input(req.input_image, e).unsqueeze(0)
+
+    def run():
+        return e.reconstruct(e.model, x, False)[0]
+
+    img = run()
+    shares = layer.last_attn[0, 0].float().cpu()             # [tokens], adds up to 1
+    heat = _change_without_attention(layer, run, img).cpu()
+    top, size = int(shares.argmax()), e.model.D.ctx_dim
+    return {
+        "heat": heat,
+        "summary": (f"Cross-attention: the bars show how much the decoder looks at each of the {len(shares)} parts "
+                    f"(tokens) of the latent code. It uses token {top} the most (code values {top * size}-"
+                    f"{(top + 1) * size - 1}). Bright pixels are where cross-attention changes the reconstruction "
+                    "the most."),
+        "scores": {f"token {i}": round(float(v), 4) for i, v in enumerate(shares)},
+    }
 
 
 # Likelihood each autoregressive model was trained with (used by the occlusion method)
@@ -1280,12 +1307,19 @@ _AR_LIKELIHOOD = {"ar_direct": "bernoulli_logits", "ar_fvsbn": "bernoulli_logits
 
 def _autoregressive_explain(e: Entry, req: ExplainRequest):
     torch.manual_seed(42 if req.seed is None else req.seed)
-    image = e.sample(e.model, None, None).view(1, *AR_SHAPES[e.name])    # the sample /generate shows
+    image = e.sample(e.model, None, None)                 # the sample /generate shows
     model = _nade_on_images(e.model) if e.name == "ar_nade" else e.model
     likelihood = _AR_LIKELIHOOD[e.name]
     try:
         if req.xai_method == "cross_attention":
             target = _parse_target(req.target_token)
+            attention = getattr(e.model, "cross_attn", None)
+            if attention is not None and abs(float(attention.gamma.detach())) > 1e-6:
+                heat, info = ar_xai.causal_attention_map(e.model, image, target=target)
+                what = (f"bright pixels are the ones that pixel {target} attended to the most" if target else
+                        "bright pixels are the ones whose prediction changes the most when attention is switched off")
+                return heat, (f"Cross-attention: {what}. On average, {info['recent']:.0%} of a pixel's attention goes "
+                              f"to the {image.size(-1)} pixels drawn just before it.")
             heat, info = ar_xai.pixel_dependency_map(model, image, target=target)
             where = (f"pixel {target}" if target else f"{info['targets']} pixels in the lower half")
             if info.get("independent"):

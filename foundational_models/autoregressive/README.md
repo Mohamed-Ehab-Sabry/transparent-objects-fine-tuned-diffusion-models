@@ -7,7 +7,7 @@ probable an image is, which GANs cannot do.
 | Class | File | How a pixel is predicted | Checkpoint image |
 | :--- | :--- | :--- | :--- |
 | `DirectModel` | [direct_method.py](direct_method.py) | Every pixel is independent | 1×128×128, black and white |
-| `FVSBN` | [fvsbn.py](fvsbn.py) | Logistic regression on the earlier pixels, with optional cross-attention | 1×16×16, black and white |
+| `FVSBN` | [fvsbn.py](fvsbn.py) | Logistic regression on the earlier pixels, with optional cross-attention | 1×32×32, black and white |
 | `GaussianNADE` | [nade.py](nade.py) | A shared hidden layer predicts a mean and a spread | 3×16×16, colour |
 
 ## Usage
@@ -22,9 +22,9 @@ flat = nade.sample(4, device="cpu")                         # [4, 768], values i
 images = flat.view(4, 16, 16, 3).permute(0, 3, 1, 2)        # to [4, 3, 16, 16]
 
 state = torch.load("Weights/ar_fvsbn.pt", map_location="cpu", weights_only=True)["model_state_dict"]
-fvsbn = FVSBN((1, 16, 16), use_cross_attn="query_embed" in state)
+fvsbn = FVSBN((1, 32, 32), use_cross_attn="query_embed" in state)
 fvsbn.load_state_dict(state)
-samples = fvsbn.generate(4)                                 # [4, 1, 16, 16], values 0 or 1
+samples = fvsbn.generate(4)                                 # [4, 1, 32, 32], values 0 or 1
 ```
 
 **NADE stores pixels as height, width, colour.** Reshape to `16, 16, 3` as above. Using `3, 16, 16` directly
@@ -35,27 +35,28 @@ scrambles the image.
 `DirectModel` and `FVSBN` have `train_step(batch)` and expect pixels that are 0 or 1. NADE is trained in
 `notebooks/nade.ipynb`.
 
-To train FVSBN on a GPU, pass the device: `FVSBN((1, 16, 16), device="cuda")`.
+To train FVSBN on a GPU, pass the device: `FVSBN((1, 32, 32), device="cuda")`. Save `input_shape` with the weights, or the backend assumes a square image.
 
 ## Results
 
 | Model | Test result | Epochs |
 | :--- | :--- | :--- |
 | Direct | 0.999 bits per dimension | 100 |
-| FVSBN, saved checkpoint without cross-attention | 0.355 bits per dimension | 100 |
+| FVSBN with cross-attention | 0.591 bits per dimension | not recorded |
+| FVSBN without cross-attention | 0.624 bits per dimension | not recorded |
 | NADE | NLL -1022.9 per image | not recorded |
 
 Lower is better. The direct model stays near 1 bit per pixel, which is no better than guessing, because it cannot
 learn shapes. NADE models continuous values, so its likelihood can be negative and cannot be compared with the
-others. In a separate comparison from the project report, cross-attention improved FVSBN from 0.624 to 0.591 bits
-per dimension.
+others. The FVSBN numbers come from the project report.
 
 ![FVSBN samples](../../outputs/fvsbn_samples.png)
 
 ## Explainability
 
-* **FVSBN:** a pixel dependency map shows how strongly the prediction relies on each earlier pixel. The app labels
-  it "Cross-Attention", but it is calculated from gradients and works with or without cross-attention.
+* **FVSBN with cross-attention:** the app highlights the pixels whose prediction changes the most when attention is
+  switched off. For a single pixel (`target_token` "row,col" in the API), it shows the attention weights themselves.
+* **FVSBN without cross-attention:** the same button shows pixel dependency, calculated from gradients.
 * **NADE:** Integrated Gradients shows which pixels contribute the most to the image's likelihood. `nade.py` also
   has per-pixel explanations and a faithfulness test.
 * **Direct:** pixels do not depend on each other, so there is nothing to explain.

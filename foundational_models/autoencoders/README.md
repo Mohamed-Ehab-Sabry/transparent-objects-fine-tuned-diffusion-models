@@ -67,7 +67,8 @@ test loss is 29,820.7 per image (reconstruction 29,599.9, KL 220.8).
 * **Stacked:** self-attention map from the encoder.
 * **VAE:** Grad-CAM on the decoder, and a walk along one latent dimension. `vae.py` also has Integrated Gradients,
   latent activity plots and `run_xai_report()` for a full report on a dataset.
-* **Vanilla:** the saved checkpoint has no cross-attention, and there are no convolutions for Grad-CAM. The app
-  shows input × gradient saliency instead.
+* **Vanilla:** the decoder splits the latent code into 8 tokens and attends to them. The app shows the attention per
+  token as bars, and highlights where cross-attention changes the reconstruction. The "Grad-CAM" button shows input ×
+  gradient saliency instead, because this model has no convolutions.
 * **Denoising, sparse, contractive:** no button in the app, but the API supports `grad_cam` and
   `input_perturbation` for them.

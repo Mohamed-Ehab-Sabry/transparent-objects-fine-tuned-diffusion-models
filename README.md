@@ -109,8 +109,9 @@ All XAI code lives in one package, `main_project/xai/`, shared by the models and
 | Stacked AE | Self-attention | Which regions the encoder attends to the most |
 | VAE | Grad-CAM | Which regions drive the decoder's output the most |
 | VAE | Latent dimension walk | What changes when one latent value moves from -3 to +3 |
+| Vanilla AE | Cross-attention | Where cross-attention changes the reconstruction. The bars show the attention per part of the latent code |
 | Vanilla AE | Input × gradient saliency (the "Grad-CAM" button) | Which pixels affect the latent code the most |
-| FVSBN | Pixel dependency (the "Cross-Attention" button) | Which earlier pixels the prediction relies on |
+| FVSBN | Cross-attention | Which pixels are predicted differently when cross-attention is switched off. Weights without cross-attention show pixel dependency instead |
 | NADE | Integrated Gradients | Which pixels contribute the most to the image's likelihood |
 
 The API also offers occlusion, latent traversal and channel ablation for many of the models. Heat maps are
@@ -131,7 +132,7 @@ resolutions and on different data splits, so do not compare numbers across rows 
 | Stacked AE | MSE 0.00268, SSIM 0.855, PSNR 27.7 dB |
 | Vanilla GAN | FID 183.8, KID 0.107 |
 | Latent Walk GAN | FID 197.5, KID 0.112 |
-| FVSBN (saved checkpoint, no cross-attention) | 0.355 bits per dimension |
+| FVSBN with cross-attention | 0.591 bits per dimension (0.624 without) |
 | NADE | Test NLL -1022.9 per image |
 
 The autoencoders reconstruct well. The GANs' high FID means their samples are still far from real photos. The
@@ -206,7 +207,7 @@ Measured through the API on an RTX 3050 Laptop GPU (4 GB):
 | Diffusion image, 512×512, 20 steps | 3.6 s |
 | DAAM map for an image that was just generated | under 0.1 s |
 | GAN, autoencoder or VAE image | 10-30 ms |
-| FVSBN / NADE image | about 40 / 100 ms |
+| FVSBN / NADE image | about 500 / 100 ms |
 
 Diffusion and the small models use separate locks, so the small ones keep working while an image is being
 generated. The autoregressive models run on the CPU on purpose: they work pixel by pixel, which is faster there.

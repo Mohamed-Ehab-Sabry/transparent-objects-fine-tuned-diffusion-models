@@ -4,6 +4,8 @@ Explainability for autoregressive image models (Direct, FVSBN, NADE).
     pixel_dependency_map(model, image)       "attention" of an autoregressive model: how strongly the
                                              conditional of target pixels depends on each earlier
                                              pixel  (|d output_t / d input|, averaged)
+    causal_attention_map(model, image)       FVSBN with cross-attention: what one pixel attended to, or
+                                             where attention changes the predictions
     likelihood_occlusion_map(model, image)   hide one patch at a time and measure how much the
                                              image's negative log-likelihood changes
     integrated_gradients_map(model, image)   Integrated Gradients of the image's negative log-likelihood
@@ -129,6 +131,35 @@ def pixel_dependency_map(model, image: torch.Tensor, target: tuple[int, int] | N
     independent = float(dep.max()) <= 0
     return dep.detach().cpu(), {"targets": len(idxs), "explicit_target": target is not None,
                                 "independent": independent}
+
+
+@torch.no_grad()
+def causal_attention_map(model, image: torch.Tensor, target: tuple[int, int] | None = None):
+    """
+    Cross-attention of a Bernoulli model whose pixel i attends to [null token, pixels 0 .. i-1].
+    `model.cross_attn` must have a `gamma` and record `last_attn` [B, N, N + 1].
+    image   [1, C, H, W]
+    target  (row, col): the attention weights this pixel gave to the earlier pixels
+    default how much each pixel's predicted probability changes when cross-attention is switched off.
+            (Averaging the attention itself is misleading: early pixels are visible to many more pixels.)
+    returns (heat[H, W], info)   info["recent"] = share of attention on the W pixels just before
+    """
+    _, C, H, W = image.shape
+    gamma = model.cross_attn.gamma
+    with_attention = torch.sigmoid(model(image))
+    pixels = model.cross_attn.last_attn[0][:, 1:].float().cpu()          # rows: predicting pixel
+    recent = float((pixels.tril(-1) - pixels.tril(-1 - W)).sum(dim=1).mean())
+    if target is not None:
+        r, c = max(0, min(H - 1, target[0])), max(0, min(W - 1, target[1]))
+        flat = pixels[[ch * H * W + r * W + c for ch in range(C)]].mean(dim=0)
+    else:
+        trained = gamma.detach().clone()
+        try:
+            gamma.data.zero_()
+            flat = (with_attention - torch.sigmoid(model(image))).abs().flatten().cpu()
+        finally:
+            gamma.data.copy_(trained)
+    return flat.view(C, H, W).mean(dim=0), {"recent": recent, "explicit_target": target is not None}
 
 
 def likelihood_occlusion_map(model, image: torch.Tensor, grid: int = 8, fill: float = 0.0,

@@ -101,7 +101,7 @@ def _declarations(types):
                         "(set target_token to a prompt word), input_perturbation (word influence), "
                         "channel_ablation (set mute_channel=true); ar_* -> input_perturbation, cross_attention, "
                         "integrated_gradients; GANs and vae -> input_perturbation, grad_cam, latent_traversal, "
-                        "latent_dimension_walk, channel_ablation; GANs and stacked_ae -> self_attention; other "
+                        "latent_dimension_walk, channel_ablation; GANs and stacked_ae -> self_attention; vanilla_ae -> cross_attention; other "
                         "autoencoders -> input_perturbation, grad_cam. "
                         "Image-input models need source_image_id. Unsupported combinations return an error. Slow.",
             parameters=S(type=T.OBJECT, properties={
