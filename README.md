@@ -181,7 +181,8 @@ download the dataset need a Kaggle token: set `KAGGLE_API_TOKEN` in your environ
 | :--- | :--- |
 | `diffusion_fine_tuning.ipynb` | LoRA fine-tuning of Stable Diffusion 1.5 |
 | `stacked_ae-vanilla_gan-latent_walk_gan.ipynb` | Stacked autoencoder, Vanilla GAN and Latent Walk GAN |
-| `BiGAN_training.ipynb`, `BIGanTraining.ipynb` | Two versions of the BiGAN training |
+| `conditional_gan.ipynb` | Conditional GAN: 50 more epochs with self-attention, starting from epoch 200. Also has BiGAN code |
+| `BiGAN_training.ipynb` | BiGAN training |
 | `cogan.ipynb` | CoGAN on MNIST |
 | `vae_XAI.ipynb` | VAE training and explainability |
 | `nade.ipynb`, `nade_explainable.ipynb` | NADE training and explainability |

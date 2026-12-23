@@ -36,7 +36,8 @@ Images must be scaled to [-1, 1], because the generators end in `tanh`.
 
 * `VanillaGAN`, `LatentWalkGAN`: `fit(dataloader, epochs)` trains and returns the loss history.
 * `BiGAN`: `fit(...)` also saves sample images and checkpoints. Set `save_dir`: the default is a Kaggle folder.
-* `cGAN`: call `train_step(images, labels)` for each batch.
+* `cGAN`: call `train_step(images, labels)` for each batch. The checkpoint was trained in
+  `notebooks/conditional_gan.ipynb` on 5,781 images: self-attention was added at epoch 200, then 50 more epochs.
 * CoGAN: the training loop is in `notebooks/cogan.ipynb`.
 
 The first two label real images 0.9 instead of 1 and add a little noise to the discriminator's input, which keeps
