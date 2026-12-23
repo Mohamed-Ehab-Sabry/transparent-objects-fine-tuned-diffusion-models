@@ -64,7 +64,7 @@ export const XAI_METHODS: Record<
     name: 'Grad-CAM',
     badge: 'VAE & Vanilla AE',
     description:
-      'Highlights spatial regions—such as edges, specular reflections, and transparency cues—that most activate internal layers.',
+      'Highlights spatial regions - such as edges, specular reflections, and transparency cues - that most activate internal layers.',
   },
   latent_dimension_walk: {
     name: 'Latent Dimension Walk',

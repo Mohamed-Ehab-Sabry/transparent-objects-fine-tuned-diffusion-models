@@ -5,6 +5,11 @@ model of the project. The class is `FineTunedDiffusion` in [diffusion.py](diffus
 
 ## How it works
 
+![Latent diffusion architecture](../../outputs/latent_diffusion_architecture.png)
+
+*Latent diffusion architecture. Figure from Rombach et al., [High-Resolution Image Synthesis with Latent Diffusion
+Models](https://arxiv.org/abs/2112.10752), CVPR 2022.*
+
 Stable Diffusion starts from random noise in a small latent space and removes the noise step by step, guided by
 the text prompt. LoRA adds small trainable matrices to the attention layers while the original weights stay
 frozen, so the model learns glass and liquids without forgetting everything else. The LoRA weights are merged
@@ -32,6 +37,27 @@ image.save("bottle.png")
 ```
 
 The same prompt, seed and settings always give the same image. For several images, image `i` uses `seed + i`.
+
+## Training
+
+The full training code is in [diffusion_fine_tuning.ipynb](../../notebooks/diffusion_fine_tuning.ipynb).
+
+| Setting | Value |
+| :--- | :--- |
+| Images | 983 train, 338 validation, 679 test, at 512×512 |
+| Trainable weights | 3.19 million, 0.37% of the U-Net |
+| Optimizer | AdamW, learning rate 1e-4, cosine schedule with 10% warm-up |
+| Batch size | 4, with 4 accumulation steps (effective 16) |
+| Epochs | 25. The app uses the epoch 12 checkpoint |
+| Prompt dropout | 10% empty prompts, needed for guidance |
+
+**Mask-weighted loss:** pixels on the glass object count fully and the background counts 0.3, so training focuses on
+the transparent object.
+
+![LoRA training curve](../../outputs/lora_training_curve.png)
+
+Validation loss falls only from 0.1349 to 0.1340 and is almost flat after epoch 10. Diffusion loss says little about
+image quality, so judge the model by its images. FID and CLIP scores against the base model are still to be done.
 
 ## Explainability
 

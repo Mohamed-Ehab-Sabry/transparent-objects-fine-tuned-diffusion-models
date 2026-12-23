@@ -18,9 +18,21 @@ Intelligence, Cairo University (Fall 2026).
 
 ## Contents
 
-[Quick start](#quick-start) · [Models](#models) · [Explainability](#explainability) · [Results](#results) ·
-[Project structure](#project-structure) · [Settings](#settings) · [API](#api) · [Performance](#performance) ·
+[How it works](#how-the-main-model-works) · [Quick start](#quick-start) · [Models](#models) · [Explainability](#explainability) · [Results](#results) ·
+[Project structure](#project-structure) · [Notebooks](#notebooks) · [Settings](#settings) · [API](#api) · [Performance](#performance) ·
 [Troubleshooting](#troubleshooting)
+
+## How the main model works
+
+![Latent diffusion architecture](outputs/latent_diffusion_architecture.png)
+
+*Latent diffusion architecture. Figure from Rombach et al., [High-Resolution Image Synthesis with Latent Diffusion
+Models](https://arxiv.org/abs/2112.10752), CVPR 2022.*
+
+Stable Diffusion works in a small **latent space** instead of on pixels. An encoder compresses the image, a U-Net
+removes noise step by step, and a decoder turns the result back into an image. The text prompt guides the U-Net
+through **cross-attention**. We train small LoRA matrices on the U-Net's attention layers, and DAAM reads the same
+cross-attention to show where each prompt word appears.
 
 ## Quick start
 
@@ -160,8 +172,19 @@ FID / CLIP comparison between the base and the fine-tuned diffusion model has no
 └── requirements-notebooks.txt   Extra packages for the notebooks
 ```
 
-`main_project/dataset.py`, `train_lora.py` and `evaluate.py` are empty placeholders: the LoRA training and
-FID / CLIP evaluation code is not in this repository.
+## Notebooks
+
+The notebooks were written for Kaggle or Colab, so change the dataset paths before running them elsewhere. Those that
+download the dataset need a Kaggle token: set `KAGGLE_API_TOKEN` in your environment and never save it in a notebook.
+
+| Notebook | Contents |
+| :--- | :--- |
+| `diffusion_fine_tuning.ipynb` | LoRA fine-tuning of Stable Diffusion 1.5 |
+| `stacked_ae-vanilla_gan-latent_walk_gan.ipynb` | Stacked autoencoder, Vanilla GAN and Latent Walk GAN |
+| `BiGAN_training.ipynb`, `BIGanTraining.ipynb` | Two versions of the BiGAN training |
+| `cogan.ipynb` | CoGAN on MNIST |
+| `vae_XAI.ipynb` | VAE training and explainability |
+| `nade.ipynb`, `nade_explainable.ipynb` | NADE training and explainability |
 
 ## Settings
 
@@ -226,6 +249,8 @@ generated. The autoregressive models run on the CPU on purpose: they work pixel 
 
 Work on a branch and open a pull request into `main`. Keep datasets, weights and `.env` out of Git.
 
-## License
+## License and credits
 
-See [LICENSE](LICENSE).
+The code is released under the [MIT License](LICENSE). Stable Diffusion 1.5 and models made from it, including the LoRA
+weights, are covered by the [CreativeML Open RAIL-M license](https://huggingface.co/spaces/CompVis/stable-diffusion-license),
+which restricts some uses. The architecture figure belongs to its authors and is shown with attribution.
