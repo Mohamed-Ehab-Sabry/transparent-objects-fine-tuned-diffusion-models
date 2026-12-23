@@ -24,7 +24,8 @@ import {
 } from './modelConfig';
 import AgentTab from './AgentTab';
 
-const API_BASE = 'http://localhost:8000';
+// 127.0.0.1, not localhost: Windows tries IPv6 first for localhost, which delays new connections
+const API_BASE: string = import.meta.env.VITE_API_BASE ?? 'http://127.0.0.1:8000';
 const FIXED_SEED = 42;
 const FIXED_SEED_2 = 99;
 

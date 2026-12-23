@@ -1,8 +1,6 @@
 import torch
 import torch.nn as nn
-import sys
-from pathlib import Path
-sys.path.append(str(Path("..").resolve()))
+
 from main_project.xai import SelfAttention2d
 
 # =========================================================
@@ -130,6 +128,8 @@ class StackedAutoencoder(nn.Module):
                 total_loss += self.train_step(real_imgs)
                 steps += 1
 
+            if steps == 0:
+                raise ValueError("The dataloader produced no batches.")
             avg_loss = total_loss / steps
             history["loss"].append(avg_loss)
             print(f"Epoch {epoch + 1}/{epochs} | Reconstruction Loss: {avg_loss:.6f}")
@@ -158,5 +158,8 @@ class StackedAutoencoder(nn.Module):
         torch.save({"model": self.state_dict(), "optimizer": self.optimizer.state_dict()}, path)
 
     def load_checkpoint(self, checkpoint):
+        """`checkpoint`: a path written by save_checkpoint(), or an already loaded dict."""
+        if not isinstance(checkpoint, dict):
+            checkpoint = torch.load(checkpoint, map_location=self.device, weights_only=True)
         self.load_state_dict(checkpoint["model"])
         self.optimizer.load_state_dict(checkpoint["optimizer"])

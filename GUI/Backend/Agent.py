@@ -1,6 +1,6 @@
 """
 Gemini agent for PRISM. It OPERATES THE PROJECT'S OWN GENERATIVE MODELS through tools:
-diffusion_ft, GANs (vanilla / conditional / BiGAN / latent-walk / CycleGAN), autoencoders
+diffusion_ft, GANs (vanilla / conditional / BiGAN / latent-walk), autoencoders
 (vanilla / denoising / sparse / stacked / contractive), VAE and the autoregressive models
 (direct / FVSBN / NADE), plus their XAI methods.
 
@@ -23,12 +23,6 @@ from typing import Any, Callable
 
 log = logging.getLogger("gan_api.agent")
 
-try:  # optional: main.py does not load .env by itself
-    from dotenv import load_dotenv
-    load_dotenv()
-except ImportError:
-    pass
-
 MAX_GENERATIONS = 8     # hard caps, enforced in code (not only in the prompt)
 MAX_EXPLAIN = 3
 PASS_AVERAGE = 4.0      # average of the 5 rating criteria at which a refine-goal can stop
@@ -48,7 +42,6 @@ Workflow
    - vanilla_gan, bigan, latent_walk_gan, vae: sample images from a seed (latent_walk_gan blends two seeds).
    - denoising_ae, sparse_ae, stacked_ae, contractive_ae, vanilla_ae: image -> image reconstruction of an
      image you already generated (pass source_image_id).
-   - cyclegan: translate an earlier image between two classes (source_image_id, cycle_from, cycle_to).
    - ar_direct, ar_fvsbn, ar_nade: low-resolution autoregressive pixel sampling from a seed.
 3. After EVERY image call rate_image and score 1-5: {", ".join(CRITERIA)}. Be strict and honest
    (1 = absent/wrong, 3 = acceptable, 5 = excellent). Judge the image as it is and mention a model's
@@ -88,13 +81,11 @@ def _declarations(types):
                         "Use the model_id and the input fields shown by list_models.",
             parameters=S(type=T.OBJECT, properties={
                 "model_id": S(type=T.STRING, description="e.g. diffusion_ft, conditional_gan, bigan, vae, "
-                                                         "denoising_ae, cyclegan, ar_nade ..."),
+                                                         "denoising_ae, ar_nade ..."),
                 **common,
                 "guidance_scale": S(type=T.NUMBER, description="diffusion_ft CFG scale, 5-12 (default 7.5)."),
                 "seed_2": S(type=T.INTEGER, description="latent_walk_gan: second seed."),
                 "alpha": S(type=T.NUMBER, description="latent_walk_gan: blend 0..1 between the two seeds."),
-                "cycle_from": S(type=T.STRING, description="cyclegan source class."),
-                "cycle_to": S(type=T.STRING, description="cyclegan target class."),
             }, required=["model_id"])),
         types.FunctionDeclaration(
             name="rate_image",
@@ -106,17 +97,21 @@ def _declarations(types):
             }, required=["image_id", *CRITERIA, "notes"])),
         types.FunctionDeclaration(
             name="explain_model",
-            description="Run an XAI method on one of our models. Methods: diffusion_ft -> cross_attention "
+            description="Run an XAI method on one of our models. Methods: diffusion_ft -> daam "
                         "(set target_token to a prompt word), input_perturbation (word influence), "
-                        "channel_ablation (set mute_channel=true); ar_* -> input_perturbation, cross_attention; "
-                        "GANs/AEs -> input_perturbation, grad_cam, latent_traversal, channel_ablation. "
+                        "channel_ablation (set mute_channel=true); ar_* -> input_perturbation, cross_attention, "
+                        "integrated_gradients; GANs and vae -> input_perturbation, grad_cam, latent_traversal, "
+                        "latent_dimension_walk, channel_ablation; GANs and stacked_ae -> self_attention; vanilla_ae -> cross_attention; other "
+                        "autoencoders -> input_perturbation, grad_cam. "
                         "Image-input models need source_image_id. Unsupported combinations return an error. Slow.",
             parameters=S(type=T.OBJECT, properties={
                 "model_id": S(type=T.STRING),
-                "xai_method": S(type=T.STRING, description="input_perturbation | cross_attention | grad_cam | "
-                                                           "latent_traversal | channel_ablation"),
+                "xai_method": S(type=T.STRING, description="daam | input_perturbation | cross_attention | "
+                                                           "integrated_gradients | grad_cam | self_attention | "
+                                                           "latent_traversal | latent_dimension_walk | "
+                                                           "channel_ablation"),
                 **common,
-                "target_token": S(type=T.STRING, description="Prompt word for cross_attention."),
+                "target_token": S(type=T.STRING, description="Prompt word for daam."),
                 "mute_channel": S(type=T.BOOLEAN, description="channel_ablation: actually mute the channels."),
             }, required=["model_id", "xai_method"])),
         types.FunctionDeclaration(

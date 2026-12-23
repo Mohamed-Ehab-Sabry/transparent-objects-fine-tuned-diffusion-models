@@ -4,8 +4,12 @@ Explainability for autoregressive image models (Direct, FVSBN, NADE).
     pixel_dependency_map(model, image)       "attention" of an autoregressive model: how strongly the
                                              conditional of target pixels depends on each earlier
                                              pixel  (|d output_t / d input|, averaged)
+    causal_attention_map(model, image)       FVSBN with cross-attention: what one pixel attended to, or
+                                             where attention changes the predictions
     likelihood_occlusion_map(model, image)   hide one patch at a time and measure how much the
                                              image's negative log-likelihood changes
+    integrated_gradients_map(model, image)   Integrated Gradients of the image's negative log-likelihood
+                                             along the straight path from a grey baseline to the image
 
 Supported model interfaces (detected automatically):
     forward(x) -> logits / probabilities [B, D]          e.g. FVSBN                 (Bernoulli)
@@ -129,6 +133,35 @@ def pixel_dependency_map(model, image: torch.Tensor, target: tuple[int, int] | N
                                 "independent": independent}
 
 
+@torch.no_grad()
+def causal_attention_map(model, image: torch.Tensor, target: tuple[int, int] | None = None):
+    """
+    Cross-attention of a Bernoulli model whose pixel i attends to [null token, pixels 0 .. i-1].
+    `model.cross_attn` must have a `gamma` and record `last_attn` [B, N, N + 1].
+    image   [1, C, H, W]
+    target  (row, col): the attention weights this pixel gave to the earlier pixels
+    default how much each pixel's predicted probability changes when cross-attention is switched off.
+            (Averaging the attention itself is misleading: early pixels are visible to many more pixels.)
+    returns (heat[H, W], info)   info["recent"] = share of attention on the W pixels just before
+    """
+    _, C, H, W = image.shape
+    gamma = model.cross_attn.gamma
+    with_attention = torch.sigmoid(model(image))
+    pixels = model.cross_attn.last_attn[0][:, 1:].float().cpu()          # rows: predicting pixel
+    recent = float((pixels.tril(-1) - pixels.tril(-1 - W)).sum(dim=1).mean())
+    if target is not None:
+        r, c = max(0, min(H - 1, target[0])), max(0, min(W - 1, target[1]))
+        flat = pixels[[ch * H * W + r * W + c for ch in range(C)]].mean(dim=0)
+    else:
+        trained = gamma.detach().clone()
+        try:
+            gamma.data.zero_()
+            flat = (with_attention - torch.sigmoid(model(image))).abs().flatten().cpu()
+        finally:
+            gamma.data.copy_(trained)
+    return flat.view(C, H, W).mean(dim=0), {"recent": recent, "explicit_target": target is not None}
+
+
 def likelihood_occlusion_map(model, image: torch.Tensor, grid: int = 8, fill: float = 0.0,
                              chunk: int = 16, likelihood: str = "auto"):
     """Hide each patch of a `grid` x `grid` layout; |delta NLL of the original image| -> heat[H, W]."""
@@ -157,3 +190,33 @@ def likelihood_occlusion_map(model, image: torch.Tensor, grid: int = 8, fill: fl
     delta = (nll - base).abs().view(1, 1, rows, cols)
     heat = F.interpolate(delta, size=(H, W), mode="bilinear", align_corners=False)[0, 0]
     return heat.detach().cpu(), {"patches": rows * cols, "base_nll": float(base)}
+
+
+def integrated_gradients_map(model, image: torch.Tensor, baseline: float = 0.5, steps: int = 64,
+                             chunk: int = 16, likelihood: str = "auto"):
+    """Integrated Gradients of NLL(image), summed as |IG| over channels -> heat[H, W].
+    `image` is [1, C, H, W] in the layout the model was trained on. info["relative_error"] is the
+    completeness error: how far sum(IG) is from NLL(image) - NLL(baseline)."""
+    _, C, H, W = image.shape
+    fwd = _make_forward(model, (C, H, W), image.device)
+    x = image.detach().reshape(1, -1)
+    base = torch.full_like(x, baseline)
+    delta = x - base
+
+    def nll(flat):
+        out, extra = fwd(flat)
+        return _nll(out, extra, flat, likelihood)
+
+    alphas = (torch.arange(steps, device=x.device, dtype=x.dtype) + 0.5) / steps    # midpoint rule
+    total = torch.zeros_like(x)
+    with torch.enable_grad():
+        for a in alphas.split(chunk):
+            point = (base + a.unsqueeze(1) * delta).requires_grad_(True)
+            total += torch.autograd.grad(nll(point).sum(), point)[0].sum(dim=0, keepdim=True)
+    ig = delta * total / steps
+
+    with torch.no_grad():
+        change = float(nll(x) - nll(base))
+    error = abs(float(ig.sum()) - change) / max(abs(change), 1e-8)
+    heat = ig.abs().view(C, H, W).sum(dim=0)
+    return heat.detach().cpu(), {"steps": steps, "relative_error": error}

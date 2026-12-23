@@ -5,10 +5,11 @@ attribution/visualization functions (no dataset downloading, DataLoader
 boilerplate, training loop, or prior-sampling cell).
 """
 
+from __future__ import annotations
+
 from pathlib import Path
 from typing import Dict, Optional, Sequence, Tuple, Union
 
-import matplotlib.pyplot as plt
 import numpy as np
 import torch
 import torch.nn as nn
@@ -188,6 +189,8 @@ def plot_latent_kl_activity(
     verbose: bool = True,
 ) -> Tuple[plt.Figure, int]:
     """Print active-unit summary and plot sorted per-dimension mean KL divergence."""
+    import matplotlib.pyplot as plt
+
     latent_dim = mean_kl.numel()
     active_units = int((mean_kl > active_threshold).sum().item())
 
@@ -353,6 +356,8 @@ def plot_attribution_overview(
     show: bool = True,
 ) -> plt.Figure:
     """Plot original, reconstruction, BCE error map, Grad-CAM (recon/KL), and IG (recon)."""
+    import matplotlib.pyplot as plt
+
     target_device = _model_device(model, device)
     model.eval()
 
@@ -447,6 +452,8 @@ def plot_latent_traversals(
     show: bool = True,
 ) -> plt.Figure:
     """Plot encoder Grad-CAM, latent traversals, and |+sigma - -sigma| diff maps."""
+    import matplotlib.pyplot as plt
+
     target_device = _model_device(model, device)
     model.eval()
 

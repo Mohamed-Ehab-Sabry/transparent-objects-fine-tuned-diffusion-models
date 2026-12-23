@@ -1,21 +1,30 @@
-# Core deep learning stack
-torch>=2.2
-torchvision>=0.17
-numpy>=1.24
+# Everything needed to run the backend, the models and the XAI code.
+#   pip install -r requirements.txt
+#
+# NVIDIA GPU on Windows: plain pip installs the CPU-only PyTorch. Install the CUDA build FIRST,
+# with the command shown at https://pytorch.org/get-started/locally/
+#
+# The version in each comment is the one the project was last tested with (Python 3.14, CPU).
 
-# Diffusion / text-to-image fine-tuning
-diffusers>=0.27
-transformers>=4.38
-accelerate>=0.27
-peft>=0.10
-safetensors>=0.4
-huggingface-hub>=0.23
+# Models
+torch>=2.2                 # 2.11.0
+torchvision>=0.17          # 0.26.0
+numpy>=1.24                # 2.4.4
+Pillow>=10.0               # 12.2.0
+matplotlib>=3.7            # 3.10.9   training and XAI plots
+tqdm>=4.66                 # 4.67.3
 
-# Evaluation + XAI
-scikit-learn>=1.3
-scipy>=1.10
-matplotlib>=3.7
-Pillow>=10.0
+# Fine-tuned Stable Diffusion
+diffusers>=0.27            # 0.43.0
+transformers>=4.38         # 5.27.1
+accelerate>=0.27           # 1.16.0
+peft>=0.10                 # 0.22.0
+safetensors>=0.4           # 0.8.0
 
-# Utilities
-tqdm>=4.66
+# Backend API (GUI/Backend)
+fastapi>=0.110             # 0.136.1
+pydantic>=2.0              # 2.13.3
+uvicorn>=0.27              # 0.46.0
+python-multipart>=0.0.9    # 0.0.27   image uploads
+python-dotenv>=1.0         # 1.2.2    reads .env
+google-genai>=1.0          # 3.12.0   Agent tab

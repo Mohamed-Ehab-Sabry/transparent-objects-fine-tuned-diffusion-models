@@ -1,36 +1,16 @@
-"""Coupled GAN (CoGAN) on unpaired MNIST (normal vs. inverted domains).
+"""Coupled GAN (CoGAN) networks for unpaired MNIST (normal vs. inverted domains).
 
-Run from the repository root:
-    python -m foundational_models.gans.cogan              # check, train, and evaluate
-    python -m foundational_models.gans.cogan --check-only # architecture & gradient tests
-    python -m foundational_models.gans.cogan --eval-only  # evaluate saved weights
+Training lives in notebooks/cogan.ipynb; this module holds the two networks and `init_weights`.
 """
 
 from __future__ import annotations
 
-import argparse
-import math
-# from pathlib import Pathq
-
-import matplotlib.pyplot as plt
 import torch
 import torch.nn as nn
-import torch.optim as optim
 from torch.nn.utils.parametrizations import spectral_norm
-from torch.utils.data import DataLoader, Subset
-from torchvision import datasets, transforms
-
-# # ---------------------------------------------------------------------------
-# # Paths & Defaults (resolved relative to repository root)
-# # ---------------------------------------------------------------------------
-# PROJECT_ROOT = Path(__file__).resolve().parents[2]
-# DATA_DIR = PROJECT_ROOT / "data"
-# WEIGHTS_DIR = PROJECT_ROOT / "weights"
-# OUTPUTS_DIR = PROJECT_ROOT / "outputs" / "cogan"
 
 DEFAULT_LATENT_DIM = 100
 DEFAULT_IMG_CHANNELS = 1
-DEFAULT_BATCH_SIZE = 64
 
 
 # ---------------------------------------------------------------------------
@@ -87,7 +67,12 @@ class CoupledGenerator(nn.Module):
     def generate(self, num_samples: int) -> tuple[torch.Tensor, torch.Tensor]:
         device = next(self.parameters()).device
         z = torch.randn(num_samples, self.latent_dim, 1, 1, device=device)
-        return self.forward(z)
+        was_training = self.training
+        self.eval()               # sample with the trained BatchNorm statistics
+        try:
+            return self.forward(z)
+        finally:
+            self.train(was_training)
 
 
 class CoupledDiscriminator(nn.Module):
