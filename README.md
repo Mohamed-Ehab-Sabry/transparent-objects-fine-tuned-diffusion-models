@@ -58,12 +58,29 @@ The notebooks need a few more packages: `pip install -r requirements-notebooks.t
 
 **2. Add the weights**
 
-The large weight files are not in Git. Get them from the team and put them in `Weights/`:
+The large weight files are not in Git. Download them from
+**[Google Drive](https://drive.google.com/drive/folders/1ANTx0tMDXbhVsfqL1I7a9IGvIjdbxefB)** (about 1 GB) into `Weights/`,
+by hand or from the project root with:
+
+```powershell
+pip install gdown
+gdown --folder "https://drive.google.com/drive/folders/1ANTx0tMDXbhVsfqL1I7a9IGvIjdbxefB" -O Weights
+```
+
+Three files have another name on Drive. Rename them, or the app shows those models as missing:
+
+```powershell
+Rename-Item Weights/direct_model.pt ar_direct.pt
+Rename-Item Weights/nade_transparent_objects.pt ar_nade.pt
+Rename-Item Weights/vae_transparent_objects.pt vae.pt
+```
+
+The app uses these files:
 
 | File or folder | Model |
 | :--- | :--- |
 | `lora_epoch_12/` | Fine-tuned diffusion (LoRA) |
-| `sd15/` | Stable Diffusion 1.5 base. If it is missing, it is downloaded from Hugging Face |
+| `sd15/` | Stable Diffusion 1.5 base. It is not on Drive: the app downloads it from Hugging Face on first use |
 | `vanilla_gan.pt`, `latent_space_walk_gan.pt` | Vanilla GAN, Latent Walk GAN |
 | `cgan_model_epoch_250.pt`, `bigan_model_epoch_251.pt` | Conditional GAN, BiGAN |
 | `vanilla_ae.pt`, `stacked_autoencoder.pt`, `vae.pt` | Vanilla, stacked and variational autoencoders |
