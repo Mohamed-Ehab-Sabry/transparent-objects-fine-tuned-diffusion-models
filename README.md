@@ -221,6 +221,7 @@ values if you use the Agent tab. Never commit `.env`: it holds your API key.
 | `DIFFUSION_BASE` | `Weights/sd15` | Another Stable Diffusion 1.5 folder or Hugging Face id |
 | `CORS_ORIGINS` | local dev ports | Web addresses allowed to call the API, separated by commas |
 | `GEMINI_API_KEY`, `GEMINI_MODEL` | | Required by the Agent tab |
+| `GEMINI_FALLBACK_MODEL` | | Other models for the Agent tab, separated by commas. Used in order when a model is overloaded or out of quota |
 
 ## API
 
