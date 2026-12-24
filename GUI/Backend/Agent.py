@@ -12,6 +12,8 @@ plain Python callables that wrap its existing model code.
 Needs:  pip install google-genai
 Env:    GEMINI_API_KEY   your key (backend only, never in the frontend)
         GEMINI_MODEL     e.g. gemini-3.8-flash
+        GEMINI_FALLBACK_MODEL   optional: other models, separated by commas, used in order when
+                                one is overloaded or out of quota
 """
 from __future__ import annotations
 
@@ -25,6 +27,9 @@ log = logging.getLogger("gan_api.agent")
 
 MAX_GENERATIONS = 8     # hard caps, enforced in code (not only in the prompt)
 MAX_EXPLAIN = 3
+RETRY_DELAYS = (2, 5, 10, 20)       # seconds between tries while Gemini is overloaded
+BUSY_CODES = {500, 502, 503, 504}   # temporary server-side errors: worth another try
+SKIP_CODES = {404, 429}             # model not available / out of quota: only another model can help
 PASS_AVERAGE = 4.0      # average of the 5 rating criteria at which a refine-goal can stop
 CRITERIA = ["refraction", "highlights", "caustics", "edges", "background"]
 
@@ -130,6 +135,33 @@ def _png(img) -> bytes:
     return buf.getvalue()
 
 
+def _ask_gemini(client, models: list[str], contents: list, cfg, emit, cancel: threading.Event):
+    """One Gemini call. An overloaded model gets one quick retry if there is another model to switch to;
+    the last model gets every retry in RETRY_DELAYS.
+    `models` keeps only the model that answered, so the rest of the run stays on it."""
+    from google.genai import errors
+
+    while True:
+        last = len(models) == 1
+        for delay in (*(RETRY_DELAYS if last else RETRY_DELAYS[:1]), None):
+            try:
+                return client.models.generate_content(model=models[0], contents=contents, config=cfg)
+            except errors.APIError as exc:
+                if exc.code not in BUSY_CODES and (last or exc.code not in SKIP_CODES):
+                    raise
+                log.warning("%s is not answering (%s)", models[0], exc.code)
+                if delay is None or exc.code in SKIP_CODES:
+                    break
+                emit({"type": "thought", "text": f"Gemini is busy. Trying again in {delay} seconds..."})
+                if cancel.wait(delay):
+                    return None
+        if last:
+            raise RuntimeError(f"Gemini ({models[0]}) is overloaded right now. Try again in a few minutes, "
+                               "or set another GEMINI_MODEL in .env.")
+        models.pop(0)
+        emit({"type": "thought", "text": f"That model is not available right now. Switching to {models[0]}."})
+
+
 def run_agent(
     goal: str,
     tools: dict[str, Callable[..., tuple[dict, Any]]],
@@ -151,6 +183,9 @@ def run_agent(
         raise RuntimeError("GEMINI_MODEL is not set (e.g. gemini-3.8-flash).")
 
     client = genai.Client(api_key=api_key)
+    cancel = cancel or threading.Event()
+    names = [model, *os.getenv("GEMINI_FALLBACK_MODEL", "").split(",")]
+    models = list(dict.fromkeys(n.strip() for n in names if n.strip()))
     cfg = types.GenerateContentConfig(
         system_instruction=SYSTEM,
         tools=_declarations(types),
@@ -191,10 +226,12 @@ def run_agent(
         return args
 
     for _ in range(max_turns):
-        if cancel is not None and cancel.is_set():
+        if cancel.is_set():
             return {"summary": "Cancelled."}
 
-        resp = client.models.generate_content(model=model, contents=contents, config=cfg)
+        resp = _ask_gemini(client, models, contents, cfg, emit, cancel)
+        if resp is None:
+            return {"summary": "Cancelled."}
         if not resp.candidates or resp.candidates[0].content is None:
             raise RuntimeError("Gemini returned no content (blocked or empty response).")
         # Keep the model turn exactly as returned: it carries the thought signatures that

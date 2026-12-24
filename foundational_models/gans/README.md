@@ -43,6 +43,9 @@ Images must be scaled to [-1, 1], because the generators end in `tanh`.
 The first two label real images 0.9 instead of 1 and add a little noise to the discriminator's input, which keeps
 the discriminator from winning too easily.
 
+**Limit of the Conditional GAN:** the training images are only labelled `prism` or `other`. The model never saw an
+example of `cup`, `bottle` or `bowl`, so choosing those classes does not give a real cup, bottle or bowl.
+
 ## Results
 
 | Model | FID | KID | Epochs |
