@@ -9,6 +9,11 @@ transmission rather than from a surface colour. This project fine-tunes Stable D
 transparent objects, compares it with a range of classic generative models, explains the models with XAI
 methods, and brings everything together in a web app called **PRISM**.
 
+![Demo of the PRISM app](outputs/demo.gif)
+
+*43-second demo: text to image, DAAM, autoencoders, VAE latent walk, GANs and the Gemini agent. Waiting times are
+shortened. [Watch the sharper MP4 version](outputs/demo.mp4).*
+
 Course project for **Generative Adversarial Networks (AI442)**, Faculty of Computers and Artificial
 Intelligence, Cairo University (Fall 2026).
 
