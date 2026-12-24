@@ -18,7 +18,7 @@ Intelligence, Cairo University (Fall 2026).
 
 ## Contents
 
-[How it works](#how-the-main-model-works) · [Quick start](#quick-start) · [Models](#models) · [Explainability](#explainability) · [Results](#results) ·
+[How it works](#how-the-main-model-works) · [Quick start](#quick-start) · [Dataset](#dataset) · [Models](#models) · [Explainability](#explainability) · [Results](#results) ·
 [Project structure](#project-structure) · [Notebooks](#notebooks) · [Settings](#settings) · [API](#api) · [Performance](#performance) ·
 [Troubleshooting](#troubleshooting)
 
@@ -105,6 +105,41 @@ npm run dev
 ```
 
 Open the address that Vite prints, normally <http://localhost:5173>.
+
+## Dataset
+
+**Download:** [Gans_project on Kaggle](https://www.kaggle.com/datasets/stud20230480/gans-project) (866 MB) ·
+[cleaned captions](https://www.kaggle.com/datasets/stud20230480/datadddd)
+
+We combined two public datasets of transparent objects. Every image has a mask that marks the transparent area.
+
+| Source | Images | What it adds |
+| :--- | :--- | :--- |
+| [Trans10K](https://arxiv.org/abs/2003.13948) (`t10k`) | 5,534 | Real scenes: doors, windows, shop fronts, cups and bottles, with natural light and reflections |
+| [ClearGrasp](https://arxiv.org/abs/1910.02550) (`cg`) | 1,267 | Small clear plastic objects on tables, with clean shapes and sharp edges |
+
+The images come in two versions:
+
+| Folder | Size | Train | Validation | Test | Used for |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `data_128` | 128×128 | 5,781 | 340 | 680 | GANs |
+| `data_512` | 512×512, with captions | 983 | 338 | 679 | LoRA fine-tuning of Stable Diffusion |
+
+`data_512` is a subset of `data_128` with the same splits, and no image appears in two splits.
+
+**Captions:** each `data_512` image has a short text such as *"three clear glass flower shaped cookie cutters"*. The
+final captions start with the trigger word `ai442_glass`. They are in the second Kaggle dataset, which the
+fine-tuning notebook also needs.
+
+**Labels:** `labels.jsonl` gives the class and source of each `data_128` image. Only two classes are present: `prism`
+(837 images, all from ClearGrasp) and `other` (5,964). No image is labelled `cup`, `bottle` or `bowl`.
+
+```powershell
+pip install kaggle
+kaggle datasets download -d stud20230480/gans-project -p data --unzip
+```
+
+The images belong to the authors of the two source datasets. Check their terms before using them outside research.
 
 ## Models
 
