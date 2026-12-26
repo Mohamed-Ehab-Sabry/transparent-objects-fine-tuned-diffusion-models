@@ -1,4 +1,4 @@
-# PRISM: Transparent Object Synthesis with Generative Models
+# [PRISM: Transparent Object Synthesis with Generative Models](https://prism-generation-heaven.vercel.app/)
 
 ![Course](https://img.shields.io/badge/Cairo%20University-FCAI%20%7C%20AI442-blue)
 ![PyTorch](https://img.shields.io/badge/PyTorch-2.2%2B-ee4c2c?logo=pytorch)
